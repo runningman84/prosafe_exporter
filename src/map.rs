@@ -22,7 +22,7 @@
 //! skips the probe ).
 
 use crate::config::{Target, Uplink};
-use crate::prosafe_switch::{engine_text, Duplex, Link, ProSafeSwitch, VlanStats};
+use crate::core::{engine_text, Duplex, Link, ProSafeSwitch, VlanStats};
 use clap::ValueEnum;
 use log::warn;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1902,7 +1902,7 @@ fn dot_graph(links: &[TopologyLink], maps: &[SwitchMap]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prosafe_switch::{VlanMembership, VlanPvid};
+    use crate::core::{VlanMembership, VlanPvid};
 
     fn port(port: u8, link: Option<Link>, duplex: Option<Duplex>, name: Option<&str>) -> PortMap {
         PortMap {

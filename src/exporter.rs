@@ -1,5 +1,5 @@
 use crate::config::{dedupe_targets, Target};
-use crate::prosafe_switch::{Duplex, Link, ProSafeSwitch, VlanStats};
+use crate::core::{Duplex, Link, ProSafeSwitch, VlanStats};
 use anyhow::{anyhow, Error as AnyhowError, Result};
 use log::{error, info, warn};
 use http_body_util::Full;

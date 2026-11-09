@@ -1,7 +1,7 @@
 mod config;
 mod exporter;
 mod map;
-mod prosafe_switch;
+mod core;
 
 use crate::config::{dedupe_targets, Target};
 use crate::exporter::Exporter;

@@ -19,7 +19,7 @@
 //! expected_speed_mbps = 1000
 //! ```
 
-use crate::prosafe_switch::Duplex;
+use crate::core::Duplex;
 use log::warn;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};

@@ -8,6 +8,7 @@ use crate::core::map::{
 };
 use crate::core::topology::{collect_links, mermaid_graph};
 use crate::core::{engine_text, Duplex, Link};
+use crate::output::web::page::html_escape;
 
 /// Render the map of every switch as the body of the web page ( the /
 /// endpoint of the web server ): one section per switch with a status
@@ -50,22 +51,6 @@ pub fn render_web(maps: &[SwitchMap]) -> String {
         has_unused,
         has_vlan_expectation,
     ));
-    out
-}
-
-/// Escape a string for an HTML text node or an ( "-quoted ) attribute
-/// value.
-pub(crate) fn html_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(c),
-        }
-    }
     out
 }
 

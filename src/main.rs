@@ -1,11 +1,10 @@
 mod config;
 mod core;
 mod exporter;
-mod map;
 mod output;
 
 use crate::config::{dedupe_targets, Target};
-use crate::exporter::Exporter;
+use crate::output::web::Exporter;
 use clap::Parser;
 use clap::ValueEnum;
 use std::collections::BTreeSet;

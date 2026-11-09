@@ -9,14 +9,14 @@
 //!
 //! The HTML of the pages is in `page` ( the shared head and foot of the
 //! pages, the landing page ) and `map_page` ( the HTML of the port map
-//! itself ). The Prometheus probe of the targets is in `crate::exporter`.
+//! itself ). The Prometheus probe of the targets is in `crate::output::prometheus`.
 
 pub mod map_page;
 pub mod page;
 
 use crate::config::{dedupe_targets, Target};
 use crate::core::map::probe_targets;
-use crate::exporter::probe;
+use crate::output::prometheus::probe;
 use crate::output::web::map_page::render_web;
 use crate::output::web::page::{
     healthz_response, landing_page_response, map_page_response, probe_disabled_response,
@@ -429,7 +429,7 @@ fn map_probe(
 mod tests {
     use super::*;
     use crate::core::Duplex;
-    use crate::exporter::render_metrics_response;
+    use crate::output::prometheus::render_metrics_response;
     use prometheus::{GaugeVec, Opts, Registry};
 
     async fn body_of<B>(response: Response<B>) -> String

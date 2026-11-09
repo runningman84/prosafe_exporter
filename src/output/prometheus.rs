@@ -2,6 +2,7 @@
 //! per-port / per-VLAN link state, speed and VLAN metrics, the
 //! `prosafe_*` gauges ), the process metrics of the exporter itself and
 //! the rendering of the /metrics endpoint in the OpenMetrics format.
+//! ( Served by the web server of `crate::output::web`. )
 
 use crate::config::Target;
 use crate::core::{Duplex, Link, ProSafeSwitch, VlanStats};

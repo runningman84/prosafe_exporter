@@ -1,6 +1,5 @@
 mod config;
 mod core;
-mod exporter;
 mod output;
 
 use crate::config::{dedupe_targets, Target};

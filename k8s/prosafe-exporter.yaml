@@ -1,0 +1,121 @@
+# Kubernetes manifests for prosafe_exporter.
+#
+# How the UDP traffic flows
+# -------------------------
+# The exporter talks to ProSAFE switches with the Netgear Switch Discovery
+# Protocol (NSDP): it sends a UDP query from port 63321 to the switch's
+# port 63322, then waits for the switch's reply on its own UDP socket, which
+# is bound to 0.0.0.0:63321 *inside the pod*.
+#
+# For this to work without hostNetwork:
+#   * the node must be able to reach the switch (same L3 network or routed),
+#   * the pod's egress to the switch is normally SNATed to the node's IP by
+#     the CNI (the default for Flannel, Calico and Cilium), so the switch
+#     sends its reply back to the node, and
+#   * the `prosafe-exporter` Service publishes UDP port 63321 on the nodes
+#     (NodePort) so that the reply addressed to the node is forwarded into
+#     the pod. Replies that carry the original source port are matched by
+#     the NAT conntrack entry and forwarded as well.
+#
+# Caveats
+# -------
+# * If your CNI does *not* masquerade (SNAT) traffic from the pod to the
+#   switch's subnet, the switch's reply is addressed to the pod IP, which
+#   the switch cannot route back. Either keep the default masquerading, or
+#   make the pod CIDR routable from the switch's network.
+# * NSDP replies are sometimes sent as UDP broadcast. Broadcast packets are
+#   never routed into a pod by a Service. If your switches only reply by
+#   broadcast, set `hostNetwork: true` on the pod (the original deployment
+#   model) or use an L2 CNI (macvlan/ipvlan) so the pod shares the switch's
+#   broadcast domain.
+apiVersion: v1
+kind: Service
+metadata:
+  name: prosafe-exporter
+  labels:
+    app.kubernetes.io/name: prosafe-exporter
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: prosafe-exporter
+  ports:
+    # HTTP endpoint scraped by Prometheus.
+    - name: http
+      protocol: TCP
+      port: 9493
+      targetPort: 9493
+    # NSDP "talk back" port: replies from the switches are delivered here.
+    # Must match the exporter's --nsdp.listen-port ( default 63321 ).
+    - name: nsdp
+      protocol: UDP
+      port: 63321
+      targetPort: 63321
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prosafe-exporter
+  labels:
+    app.kubernetes.io/name: prosafe-exporter
+spec:
+  replicas: 1
+  strategy:
+    # Only one pod may bind the NSDP reply flow per node at a time.
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prosafe-exporter
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prosafe-exporter
+    spec:
+      # Pin the pod to a node that is attached to the switch's network:
+      #      nodeSelector:
+      #        switch-network: "true"
+      containers:
+        - name: prosafe-exporter
+          image: ghcr.io/dalance/prosafe_exporter:latest
+          args:
+            # Probe one static switch on every scrape. Omit this flag and
+            # use /probe?target=host:iface per request instead.
+            # - --target=switch1:eth0
+            # Load switch/port names and expected link speeds/duplex from a
+            # config file ( e.g. mounted from a ConfigMap ).
+            # - --config=/etc/prosafe_exporter/prosafe_exporter.toml
+            # Probe the VLAN configuration ( engine mode, PVIDs, untagged /
+            # tagged port membership ) as well; off by default. Sends two
+            # extra NSDP requests per target ( engine mode and PVIDs, then
+            # the matching membership tag ) and caches the result for
+            # --probe.vlan-ttl seconds ( 900 by default ), so the extra
+            # traffic is one probe per cache expiration, not per scrape.
+            # - --probe.vlan
+            # Change the NSDP "talk back" port ( keep the Service's nsdp
+            # targetPort in sync if you do ).
+            # - --nsdp.listen-port=63321
+            - --web.listen-address=:9493
+          ports:
+            - name: http
+              containerPort: 9493
+              protocol: TCP
+            - name: nsdp
+              containerPort: 63321 # keep in sync with --nsdp.listen-port
+              protocol: UDP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi

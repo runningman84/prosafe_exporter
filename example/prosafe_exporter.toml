@@ -1,0 +1,82 @@
+# Example configuration file for prosafe_exporter ( see the README ).
+#
+# Pass the file to the exporter with --config ( or the CONFIG environment
+# variable ). Each [switches.<name>] section names a switch and defines
+# the target that is probed for it; every [switches.<name>.ports.<no>]
+# section names a port and/or defines the link speed and duplex mode the
+# port is expected to run at.
+#
+# The switch name is exposed as the "switch" label and the port name as
+# the "port_name" label of all prosafe_* metrics. The expected link speed
+# is exposed as prosafe_expected_link_speed and the expected duplex mode
+# as prosafe_expected_link_duplex ( 1: full, 0: half ), which makes
+# alerting rules like these possible:
+#
+#   prosafe_link_speed < prosafe_expected_link_speed
+#   prosafe_link_duplex != prosafe_expected_link_duplex
+#
+# The observed VLAN metrics ( engine mode, PVIDs, untagged / tagged
+# port membership ) are probed when the exporter runs with
+# --probe.vlan and are cached for --probe.vlan-ttl seconds ( 900 by
+# default ). The expected VLAN configuration of a port ( expected_pvid,
+# expected_untagged_vlans, expected_tagged_vlans ) is config driven and
+# is exposed as prosafe_expected_port_pvid and
+# prosafe_expected_port_vlan_untagged / prosafe_expected_port_vlan_tagged,
+# which makes alerting rules like this possible:
+#
+#   prosafe_port_pvid != prosafe_expected_port_pvid
+#   prosafe_port_vlan_untagged != prosafe_expected_port_vlan_untagged
+
+[switches.core]
+# The target to probe: "host", "host:if_name" or "host:*" ( the same
+# format as --target ).
+target = "192.168.0.1:eth0"
+
+[switches.core.ports.1]
+name = "uplink"
+expected_speed_mbps = 10000
+expected_duplex = "full"
+
+[switches.core.ports.2]
+name = "rack-1"
+expected_speed_mbps = 1000
+
+# A port may also be named only, without an expected speed or duplex.
+[switches.core.ports.3]
+name = "spare"
+
+[switches.edge]
+target = "192.168.0.2"
+
+[switches.edge.ports.4]
+name = "server"
+expected_speed_mbps = 1000
+
+# A port that may be down on purpose ( e.g. a notebook that is powered
+# off at night ): a down link is not unexpected ( no "!" in the map,
+# and the expectation-based alerts do not fire when combined with
+# prosafe_port_allow_down ), but the expected speed and duplex still
+# apply when the link is up.
+[switches.edge.ports.5]
+name = "notebook"
+expected_speed_mbps = 1000
+allow_down = true
+
+# A free port ( a spare in the patch panel ): the expected state is a
+# down link, an up link is unexpected ( "!" in the map, and
+# prosafe_port_unused == 1 and prosafe_link_speed > 0 fires the alert ).
+# An unused port must not define an expected speed or duplex.
+[switches.edge.ports.6]
+name = "spare"
+unused = true
+
+# The expected VLAN configuration of a port ( only meaningful with
+# --probe.vlan ): the PVID and the VLANs the port should be a member of
+# untagged ( carried without an 802.1Q tag ) or tagged ( carried with
+# the tag ). Each list is compared as a whole against the observed
+# membership.
+[switches.edge.ports.7]
+name = "server"
+expected_pvid = 10
+expected_untagged_vlans = [ 10 ]
+expected_tagged_vlans = [ 100 ]

@@ -1,0 +1,184 @@
+# Port allocation of three ProSAFE test switches, for the --map option
+# ( and as static probe targets ):
+#
+#   prosafe_exporter --config example/prosafe_exporter.map.toml --map
+#
+# Switch 1 ( 16 ports )       192.168.88.11
+# Switch 2 ( 8 ports, PoE )   192.168.88.12
+# Switch 3 ( 8 ports )        192.168.88.13
+#
+# Without an explicit interface ( "host" instead of "host:if_name" ) the
+# network interface that reaches the switch is auto-detected.
+#
+# Ports with expected_speed_mbps / expected_duplex are checked by --map:
+# a port whose actual speed or duplex deviates from the expectation ( or
+# a port that is down although an expectation is set ) is marked with "!"
+# and counted as "unexpected" in the switch title.
+#
+# Ports with an uplink are shown in the topology section of the --map
+# output: "<switch>:<port>" links the port to a port of another switch
+# of this file ( referenced by the switch name ), "external:<device>"
+# links it to a device outside the switch set ( e.g. a router or a WLAN
+# access point, marked with a "*" in the topology ). The link state of
+# every end is shown with the same colors as the port cells.
+
+[switches.switch-1]
+target = "192.168.88.11"
+
+[switches.switch-1.ports.1]
+name = "PC Philipp"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+allow_down = true
+
+[switches.switch-1.ports.2]
+name = "Notebook Philipp"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+allow_down = true
+
+[switches.switch-1.ports.3]
+name = "PC Franci"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+allow_down = true
+
+[switches.switch-1.ports.4]
+name = "Kabel Tisch weiß"
+allow_down = true
+
+[switches.switch-1.ports.5]
+name = "WX030"
+
+[switches.switch-1.ports.6]
+name = "Asrock N100"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+
+[switches.switch-1.ports.7]
+name = "Ugreen NAS"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+
+[switches.switch-1.ports.8]
+name = "frei"
+
+[switches.switch-1.ports.9]
+name = "Kabel Flex"
+allow_down = true
+
+[switches.switch-1.ports.10]
+name = "Printer"
+expected_speed_mbps = 100
+expected_duplex = "full"
+allow_down = true
+
+[switches.switch-1.ports.11]
+name = "Cubi1"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+
+[switches.switch-1.ports.12]
+name = "Cubi2"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+
+[switches.switch-1.ports.13]
+name = "Cubi3"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+
+[switches.switch-1.ports.14]
+name = "Uplink Switch 3"
+uplink = "switch-3:8"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+
+[switches.switch-1.ports.15]
+name = "Uplink Switch 2"
+uplink = "switch-2:8"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+
+[switches.switch-1.ports.16]
+name = "Uplink Router"
+uplink = "external:router"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+
+# Switch 2 is an 8-port PoE switch ( "POE" in the port list names the
+# switch, not a port ).
+[switches.switch-2]
+target = "192.168.88.12"
+
+[switches.switch-2.ports.1]
+name = "WLAN AP 1"
+uplink = "external:WLAN AP 1"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+
+[switches.switch-2.ports.2]
+name = "WLAN AP 2"
+uplink = "external:WLAN AP 2"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+
+[switches.switch-2.ports.3]
+name = "frei"
+
+[switches.switch-2.ports.4]
+name = "IP Camera"
+expected_speed_mbps = 100
+expected_duplex = "full"
+
+[switches.switch-2.ports.5]
+name = "frei"
+
+[switches.switch-2.ports.6]
+name = "Hue Hub"
+expected_speed_mbps = 100
+expected_duplex = "full"
+
+[switches.switch-2.ports.7]
+name = "frei"
+
+[switches.switch-2.ports.8]
+name = "Uplink Switch 1"
+uplink = "switch-1:15"
+expected_speed_mbps = 1000
+expected_duplex = "full"
+
+[switches.switch-3]
+target = "192.168.88.13"
+
+[switches.switch-3.ports.1]
+name = "Media"
+
+[switches.switch-3.ports.2]
+name = "TV"
+allow_down = true
+
+[switches.switch-3.ports.3]
+name = "AV481"
+allow_down = true
+
+[switches.switch-3.ports.4]
+name = "Console?"
+allow_down = true
+
+[switches.switch-3.ports.5]
+name = "frei"
+
+[switches.switch-3.ports.6]
+name = "frei"
+
+[switches.switch-3.ports.7]
+name = "IP Phone"
+expected_speed_mbps = 100
+expected_duplex = "full"
+
+[switches.switch-3.ports.8]
+name = "Uplink Switch 1"
+uplink = "switch-1:14"
+expected_speed_mbps = 1000
+expected_duplex = "full"

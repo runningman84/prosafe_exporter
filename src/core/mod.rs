@@ -12,11 +12,15 @@
 //!   switch: the link state of every port plus the expectations of the
 //!   config file and the VLAN configuration ) and the probe itself; the
 //!   common data model of every output.
+//! - `topology`: the interconnect links of the switches ( derived from
+//!   the `uplink` annotations of the config file ) and the graph
+//!   descriptions of them ( Mermaid, Graphviz DOT ).
 
 pub mod map;
 pub mod protocol;
 pub mod stats;
 pub mod switch;
+pub mod topology;
 
 pub use stats::*;
 pub use switch::ProSafeSwitch;

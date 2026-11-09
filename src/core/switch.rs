@@ -10,7 +10,7 @@ use crate::core::protocol::{
 };
 use crate::core::stats::{bitmap_ports, engine_text, PortStats, SpeedStats, VlanStats};
 use anyhow::{anyhow, Error};
-use combine::{any, Parser};
+use combine::Parser;
 use interfaces::{HardwareAddr, Interface};
 use log::debug;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};

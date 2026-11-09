@@ -626,7 +626,7 @@ fn map_probe(
     probe_timeout: Duration,
 ) -> Response<Full<Bytes>> {
     let _guard = mutex.lock();
-    let maps = crate::map::probe_targets(targets, nsdp_listen_port, probe_timeout, true);
+    let maps = crate::core::map::probe_targets(targets, nsdp_listen_port, probe_timeout, true);
     let body = crate::map::render_web(&maps);
     map_page_response(&body, maps.len(), &self_url)
 }

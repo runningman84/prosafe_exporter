@@ -8,13 +8,15 @@
 //! - `switch`: the client of one switch ( sending the NSDP requests
 //!   through a network interface, auto-detecting the interface that
 //!   reaches the switch, the human readable debug logging ).
+//! - `map`: the probe result of one target ( the "port map" of the
+//!   switch: the link state of every port plus the expectations of the
+//!   config file and the VLAN configuration ) and the probe itself; the
+//!   common data model of every output.
 
+pub mod map;
 pub mod protocol;
 pub mod stats;
 pub mod switch;
 
-pub use stats::{
-    Duplex, Link, PortStat, PortStats, SpeedStat, SpeedStats, VlanMembership, VlanPvid,
-    VlanStats, engine_text,
-};
+pub use stats::*;
 pub use switch::ProSafeSwitch;

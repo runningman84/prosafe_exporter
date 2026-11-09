@@ -1,7 +1,8 @@
 mod config;
+mod core;
 mod exporter;
 mod map;
-mod core;
+mod output;
 
 use crate::config::{dedupe_targets, Target};
 use crate::exporter::Exporter;
@@ -172,7 +173,7 @@ pub struct Opt {
     /// Graphviz DOT graph ( render with `dot -Tsvg` ) and all the link
     /// list plus both graph descriptions.
     #[arg(long = "map.topo", default_value = "ascii", env = "MAP_TOPO")]
-    pub map_topo: map::TopoFormat,
+    pub map_topo: output::cli::TopoFormat,
 
     /// Probe the VLAN configuration of the switches for the --map output
     /// ( the engine mode and, for every port, the PVID and the untagged /
@@ -336,7 +337,7 @@ fn main() {
             MapColor::Always => true,
             MapColor::Never => false,
         };
-        std::process::exit(map::run(
+        std::process::exit(output::cli::run(
             &targets,
             opt.nsdp_listen_port,
             probe_timeout,
@@ -481,14 +482,14 @@ mod tests {
     fn test_map_topo_from_args() {
         assert_eq!(
             Opt::parse_from(["prosafe_exporter", "--map"]).map_topo,
-            map::TopoFormat::Ascii
+            output::cli::TopoFormat::Ascii
         );
         for (arg, expected) in [
-            ("ascii", map::TopoFormat::Ascii),
-            ("list", map::TopoFormat::List),
-            ("mermaid", map::TopoFormat::Mermaid),
-            ("dot", map::TopoFormat::Dot),
-            ("all", map::TopoFormat::All),
+            ("ascii", output::cli::TopoFormat::Ascii),
+            ("list", output::cli::TopoFormat::List),
+            ("mermaid", output::cli::TopoFormat::Mermaid),
+            ("dot", output::cli::TopoFormat::Dot),
+            ("all", output::cli::TopoFormat::All),
         ] {
             let opt = Opt::parse_from(["prosafe_exporter", "--map", "--map.topo", arg]);
             assert_eq!(opt.map_topo, expected, "arg {arg}");

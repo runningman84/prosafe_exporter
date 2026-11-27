@@ -1,2 +1,5 @@
 /target
 **/*.rs.bk
+
+# the real ( unanonymized ) port allocation of the example switches
+example/prosafe_exporter.map.local.toml

@@ -8,14 +8,195 @@ use crate::core::protocol::{
     QueryRequest, QueryResponse, ResponseParser, TAG_PORT_STATISTICS, TAG_PORT_STATUS,
     TAG_VLAN_802_1Q_CONF, TAG_VLAN_PORT_CONF, TAG_VLAN_PVID, TAG_VLAN_TYPE,
 };
-use crate::core::stats::{bitmap_ports, engine_text, PortStats, SpeedStats, VlanStats};
-use anyhow::{anyhow, Error};
+use crate::core::stats::{PortStats, SpeedStats, VlanStats, bitmap_ports, engine_text};
+use anyhow::{Error, anyhow};
 use combine::Parser;
-use interfaces::{HardwareAddr, Interface};
-use log::debug;
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use http_body_util::Full;
+use hyper::Request;
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use interfaces::{HardwareAddr, Interface, Kind};
+use log::{debug, info};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// The shared state of the probe ( one instance per exporter process,
+/// created in `main` and shared with the web server and the one-shot
+/// map ): the UDP port the switch replies are received on ( the "talk
+/// back" port ), the interface that successfully reached each
+/// auto-detected switch ( cached for the lifetime of the process so
+/// scrapes do not rescan all network interfaces ), the interfaces that
+/// successfully reached a switch during auto-detection ( in the order of
+/// their first success, so the auto-detection of the next switch tries
+/// them before the rest, because a typical setup reaches all switches
+/// over the same network interface ) and the interface configured for
+/// targets without an explicit interface ( --default-interface ).
+///
+/// Keeping this state in an explicit struct ( instead of process-wide
+/// statics ) makes the probe testable in isolation ( a fresh context per
+/// test ) and makes the " one process, one exporter " assumption
+/// explicit: two exporter instances in one process ( e.g. in a test )
+/// get their own, independent state.
+pub struct ProbeContext {
+    /// The local UDP port the switch replies to ( the "talk back" port,
+    /// 63321 by default; see --nsdp.listen-port ).
+    nsdp_listen_port: u16,
+    /// The interface that successfully reached each auto-detected switch.
+    iface_cache: Mutex<HashMap<String, String>>,
+    /// The interfaces that successfully reached a switch during
+    /// auto-detection, in the order of their first success.
+    detected_ifaces: Mutex<Vec<String>>,
+    /// The interface configured for targets without an explicit
+    /// interface ( via `set_default_interface` ), or None when the
+    /// interface is auto-detected.
+    default_iface: Option<String>,
+    /// A dedicated current-thread runtime for the HTTP reachability
+    /// checks ( `block_on` cannot be called from inside the web
+    /// server's asynchronous context ).
+    http_runtime: tokio::runtime::Runtime,
+}
+
+impl ProbeContext {
+    pub fn new(nsdp_listen_port: u16) -> Self {
+        ProbeContext {
+            nsdp_listen_port,
+            iface_cache: Mutex::new(HashMap::new()),
+            detected_ifaces: Mutex::new(Vec::new()),
+            default_iface: None,
+            http_runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .expect("failed to create HTTP runtime"),
+        }
+    }
+
+    /// The local UDP port the switch replies to ( the "talk back" port ).
+    pub fn nsdp_listen_port(&self) -> u16 {
+        self.nsdp_listen_port
+    }
+
+    /// Set the interface used for targets without an explicit interface.
+    /// When configured, auto-detection is bypassed entirely. ( Called
+    /// once at startup, before the context is shared. )
+    pub fn set_default_interface(&mut self, if_name: &str) {
+        self.default_iface = Some(if_name.to_string());
+    }
+
+    /// The interface configured for targets without an explicit interface
+    /// ( via `set_default_interface` ), or None when the interface is
+    /// auto-detected.
+    pub fn default_interface(&self) -> Option<&str> {
+        self.default_iface.as_deref()
+    }
+
+    /// The guard on the interface cache. Held through discovery as well
+    /// as lookup so concurrent probes of the same target cannot each
+    /// scan every interface.
+    pub(crate) fn iface_cache_lock(
+        &self,
+    ) -> Result<MutexGuard<'_, HashMap<String, String>>, Error> {
+        self.iface_cache
+            .lock()
+            .map_err(|_| anyhow!("interface cache lock poisoned"))
+    }
+
+    /// Cache the interface that reached `host` ( by an NSDP probe or a
+    /// non-NSDP check, such as the startup HTTP GET ), so that the
+    /// probes of `host` use it without re-detecting. The interface is
+    /// recorded as a detected interface as well, so the auto-detection
+    /// of the next switch tries it first.
+    pub fn cache_iface(&self, host: &str, if_name: &str) -> Result<(), Error> {
+        let mut cache = self.iface_cache_lock()?;
+        cache
+            .entry(host.to_string())
+            .or_insert_with(|| if_name.to_string());
+        self.record_detected_iface(if_name);
+        Ok(())
+    }
+
+    /// Record the interface that successfully reached a switch during the
+    /// auto-detection ( order of first success, no duplicates ), so that
+    /// the auto-detection of the next switch tries it before the other
+    /// interfaces.
+    pub fn record_detected_iface(&self, if_name: &str) {
+        let Ok(mut list) = self.detected_ifaces.lock() else {
+            return;
+        };
+        if !list.iter().any(|name| name == if_name) {
+            list.push(if_name.to_string());
+        }
+    }
+
+    /// The candidate network interfaces for the auto-detection, in probe
+    /// order: the interfaces that already reached a switch ( in the order
+    /// of their first success ) first, then the remaining active
+    /// interfaces, common physical / management names ( eth0, eno1, ... )
+    /// before the rest. Loopback, down and carrier-less interfaces are
+    /// excluded. The order is stable: interfaces with the same rank keep
+    /// their kernel order.
+    pub fn candidate_ifaces(&self) -> Result<Vec<Interface>, Error> {
+        let detected = self
+            .detected_ifaces
+            .lock()
+            .map_err(|_| anyhow!("detected interface list lock poisoned"))?
+            .clone();
+
+        let mut ifaces: Vec<Interface> = Interface::get_all()
+            .map_err(|_| anyhow!("failed to get network interfaces"))?
+            .into_iter()
+            .filter(|iface| !iface.is_loopback() && iface.is_up() && iface.is_running())
+            .collect();
+
+        ifaces.sort_by_key(|iface| candidate_order(&iface.name, &detected));
+        Ok(ifaces)
+    }
+
+    /// The runtime the HTTP GET diagnostics run on.
+    pub(crate) fn http_runtime(&self) -> &tokio::runtime::Runtime {
+        &self.http_runtime
+    }
+}
+
+/// The rank of a network interface name in the auto-detection: common
+/// physical and management names ( eth0, eno1, ... ) are tried first so
+/// that the detection stays fast on nodes with many virtual interfaces
+/// ( e.g. Kubernetes nodes full of veth pairs, container and Cilium
+/// interfaces ).
+fn iface_priority(name: &str) -> u8 {
+    if name.starts_with("eth") {
+        0
+    } else if name.starts_with("eno") {
+        1
+    } else if name.starts_with("en") {
+        2
+    } else if name.starts_with("bond") || name.starts_with("br") {
+        3
+    } else if name.starts_with("wl") {
+        4
+    } else {
+        5
+    }
+}
+
+/// The sort key of one interface name in the auto-detection order:
+/// the interfaces that already reached a switch ( in the order of their
+/// first success ) come first, then the remaining interfaces by
+/// `iface_priority`.
+fn candidate_order(name: &str, detected: &[String]) -> (u8, u32) {
+    match detected.iter().position(|d| d == name) {
+        Some(pos) => (0, pos as u32),
+        None => (1, iface_priority(name) as u32),
+    }
+}
+
+/// The candidate network interfaces for the auto-detection, in probe
+/// order: the interfaces that already reached a switch ( in the order of
+/// their first success ) first, then the remaining active interfaces,
+/// common physical / management names ( eth0, eno1, ... ) before the
 /// The number of times each NSDP request is sent. The switches ( and the
 /// links in between ) drop requests and replies now and then, so a
 /// missing reply is retried before the request is given up on.
@@ -24,19 +205,17 @@ const REQUEST_ATTEMPTS: u32 = 2;
 pub struct ProSafeSwitch {
     hostname: String,
     if_name: String,
-    bind_port: u16,
     timeout: Duration,
 }
 
 impl ProSafeSwitch {
-    /// `bind_port` is the local UDP port the switch replies to ( the
-    /// "talk back" port ); it is 63321 by default. `timeout` bounds each
-    /// NSDP request.
-    pub fn new(hostname: &str, if_name: &str, bind_port: u16, timeout: Duration) -> Self {
+    /// `timeout` bounds each NSDP request. The local UDP port the switch
+    /// replies to ( the "talk back" port ) comes from the `ProbeContext`
+    /// the request is sent through ( --nsdp.listen-port ).
+    pub fn new(hostname: &str, if_name: &str, timeout: Duration) -> Self {
         ProSafeSwitch {
             hostname: String::from(hostname),
             if_name: String::from(if_name),
-            bind_port,
             timeout,
         }
     }
@@ -55,6 +234,7 @@ impl ProSafeSwitch {
     /// describe_request / describe_response ).
     fn request_on(
         &self,
+        ctx: &ProbeContext,
         if_name: &str,
         timeout: Duration,
         tags: &[u16],
@@ -80,15 +260,37 @@ impl ProSafeSwitch {
                 describe_request(&self.hostname, if_name, attempt, attempts, &req, &raw)
             );
 
-            let socket = UdpSocket::bind(("0.0.0.0", self.bind_port))?;
+            // Bind the device to keep both the request and reply on the
+            // selected interface. Keep the local address wildcard: some
+            // switches reply to the talk-back port with a UDP broadcast,
+            // which a socket bound to the interface's unicast IPv4 address
+            // cannot receive ( the kernel matches replies on the
+            // destination address, so a 255.255.255.255 reply is only
+            // delivered to a socket bound to 0.0.0.0:port ).
+            let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+            // Receiving broadcast replies needs no special option, but the
+            // query itself is sent to the broadcast address when the target
+            // is one ( e.g. 255.255.255.255, the classic NSDP discovery
+            // address ), and send_to to a broadcast destination fails with
+            // EACCES unless SO_BROADCAST is set.
+            socket.set_broadcast(true)?;
+            #[cfg(target_os = "linux")]
+            socket.bind_device(Some(if_name.as_bytes()))?;
+            socket.bind(
+                &SocketAddr::new(
+                    IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                    ctx.nsdp_listen_port(),
+                )
+                .into(),
+            )?;
+            let socket: UdpSocket = socket.into();
             socket.send_to(&raw, sw_addr)?;
 
             let mut buf = [0; 1308];
             let deadline = Instant::now() + timeout;
             loop {
-                let _ = socket.set_read_timeout(Some(
-                    deadline.saturating_duration_since(Instant::now()),
-                ));
+                let _ = socket
+                    .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())));
                 match socket.recv_from(&mut buf) {
                     // The reply of this request ( same sequence number ).
                     Ok((len, src_addr)) if QueryResponse::seq(&buf[..len]) == Some(seq) => {
@@ -122,37 +324,131 @@ impl ProSafeSwitch {
         Err(last_err)
     }
 
-    fn request(&self, tags: &[u16]) -> Result<Vec<u8>, Error> {
-        self.request_on(&self.if_name, self.timeout, tags, REQUEST_ATTEMPTS)
+    fn request(&self, ctx: &ProbeContext, tags: &[u16]) -> Result<Vec<u8>, Error> {
+        self.request_on(ctx, &self.if_name, self.timeout, tags, REQUEST_ATTEMPTS)
+    }
+
+    /// Send an HTTP GET request to the switch's web interface via `if_name`.
+    /// This is a reachability diagnostic; a successful HTTP GET does not imply
+    /// that NSDP/UDP is available.
+    pub fn http_get(
+        &self,
+        ctx: &ProbeContext,
+        if_name: &str,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        let iface = Interface::get_by_name(if_name)?
+            .ok_or_else(|| anyhow!("failed to get network interface '{}'", if_name))?;
+
+        let local_ip = iface
+            .addresses
+            .iter()
+            .find(|address| address.kind == Kind::Ipv4)
+            .and_then(|address| address.addr)
+            .map(|address| address.ip())
+            .filter(IpAddr::is_ipv4)
+            .ok_or_else(|| anyhow!("network interface '{}' has no IPv4 address", if_name))?;
+
+        // Resolve the switch hostname to an IPv4 address ( the socket
+        // below is IPv4-only ).
+        let sw_addr = format!("{}:80", self.hostname)
+            .to_socket_addrs()?
+            .find(|addr| addr.is_ipv4())
+            .ok_or_else(|| anyhow!("failed to resolve '{}'", self.hostname))?;
+
+        // Bind the TCP socket to the specific interface and connect it
+        // ( the connect is bounded by `timeout` as well ), then hand the
+        // connected stream to the hyper HTTP client.
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        socket.bind(&SocketAddr::new(local_ip, 0).into())?;
+        #[cfg(target_os = "linux")]
+        socket.bind_device(Some(if_name.as_bytes()))?;
+        socket.connect_timeout(&sw_addr.into(), timeout)?;
+
+        ctx.http_runtime().block_on(async move {
+            tokio::time::timeout(timeout, async {
+                // Tokio takes the connected socket over, which requires
+                // non-blocking mode and a running runtime.
+                socket.set_nonblocking(true)?;
+                let stream = tokio::net::TcpStream::from_std(socket.into())?;
+
+                // A real HTTP/1.1 client connection ( hyper ) instead of a
+                // hand-built request string: the GET is only successful
+                // when the switch answers with a valid HTTP response.
+                let io = TokioIo::new(stream);
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+                // Drive the connection so the request and response are
+                // actually exchanged over the socket.
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let request = Request::builder()
+                    .method(hyper::Method::GET)
+                    .uri("/")
+                    .header("host", self.hostname.clone())
+                    .body(Full::new(Bytes::new()))?;
+                let response = sender.send_request(request).await?;
+                debug!(
+                    "HTTP GET to {} via {} responded with {}",
+                    self.hostname,
+                    if_name,
+                    response.status()
+                );
+                Ok::<(), Error>(())
+            })
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "HTTP GET to {} via {} timed out after {:?}",
+                    self.hostname,
+                    if_name,
+                    timeout
+                )
+            })?
+        })
     }
 
     /// Search for a non-loopback interface that reaches the switch. Each
     /// probe request is bounded by `timeout` and, if `deadline` is given,
     /// the whole scan stops once the deadline has passed, so that a probe
     /// always stays within its per-target time budget.
-    pub fn find_iface(&self, timeout: Duration, deadline: Option<Instant>) -> Result<String, Error> {
-        let ifaces =
-            Interface::get_all().map_err(|_| anyhow!("failed to get network interfaces"))?;
+    pub fn find_iface(
+        &self,
+        ctx: &ProbeContext,
+        timeout: Duration,
+        deadline: Option<Instant>,
+    ) -> Result<String, Error> {
+        if let Some(iface) = ctx.default_interface() {
+            return Ok(iface.to_string());
+        }
+
+        // Hold the lock through discovery as well as lookup so concurrent
+        // probes of the same target cannot each scan every interface.
+        let mut cache = ctx.iface_cache_lock()?;
+        if let Some(iface) = cache.get(&self.hostname) {
+            return Ok(iface.clone());
+        }
+
+        // Interfaces that already reached another switch are tried
+        // first, then the active interfaces in the common-name order ( see
+        // ProbeContext::candidate_ifaces ).
+        let ifaces = ctx.candidate_ifaces()?;
 
         for iface in ifaces {
-            // The switch is never reachable over the loopback interface.
-            if iface.is_loopback() {
-                continue;
-            }
-
-            if let Some(deadline) = deadline {
-                if Instant::now() >= deadline {
-                    return Err(anyhow!(
-                        "time budget exhausted while searching for an interface to reach {}",
-                        self.hostname
-                    ));
-                }
+            if let Some(deadline) = deadline
+                && Instant::now() >= deadline
+            {
+                return Err(anyhow!(
+                    "time budget exhausted while searching for an interface to reach {}",
+                    self.hostname
+                ));
             }
 
             // A failed request (timeout, no route, no MAC, ...) or a
             // non-NSDP reply just means this interface does not reach the
             // switch; keep looking.
             let Ok(ret) = self.request_on(
+                ctx,
                 &iface.name,
                 timeout,
                 &[TAG_PORT_STATISTICS],
@@ -164,7 +460,14 @@ impl ProSafeSwitch {
                 continue;
             };
             if !stat.stats.is_empty() {
-                return Ok(iface.name.clone());
+                let name = iface.name.clone();
+                cache.insert(self.hostname.clone(), name.clone());
+                ctx.record_detected_iface(&name);
+                info!(
+                    "auto-detected network interface '{}' for switch {} (cached for subsequent probes)",
+                    name, self.hostname
+                );
+                return Ok(name);
             }
         }
 
@@ -174,12 +477,12 @@ impl ProSafeSwitch {
         ))
     }
 
-    pub fn port_stat(&self) -> Result<PortStats, Error> {
-        PortStats::decode(&self.request(&[TAG_PORT_STATISTICS])?)
+    pub fn port_stat(&self, ctx: &ProbeContext) -> Result<PortStats, Error> {
+        PortStats::decode(&self.request(ctx, &[TAG_PORT_STATISTICS])?)
     }
 
-    pub fn speed_stat(&self) -> Result<SpeedStats, Error> {
-        SpeedStats::decode(&self.request(&[TAG_PORT_STATUS])?)
+    pub fn speed_stat(&self, ctx: &ProbeContext) -> Result<SpeedStats, Error> {
+        SpeedStats::decode(&self.request(ctx, &[TAG_PORT_STATUS])?)
     }
 
     /// Request the VLAN configuration ( engine mode, per-port VLAN ID,
@@ -198,27 +501,26 @@ impl ProSafeSwitch {
     ///
     /// A failed membership query degrades to missing membership data;
     /// the probe only fails when the engine/PVID query fails.
-    pub fn vlan_stat(&self) -> Result<VlanStats, Error> {
-        let mut stat = self.vlan_tag(&[TAG_VLAN_TYPE, TAG_VLAN_PVID])?;
+    pub fn vlan_stat(&self, ctx: &ProbeContext) -> Result<VlanStats, Error> {
+        let mut stat = self.vlan_tag(ctx, &[TAG_VLAN_TYPE, TAG_VLAN_PVID])?;
         let membership_tag = match stat.engine {
             Some(1) | Some(2) => Some(TAG_VLAN_PORT_CONF),
             Some(3) | Some(4) => Some(TAG_VLAN_802_1Q_CONF),
             _ => None,
         };
-        if let Some(tag) = membership_tag {
-            match self.vlan_tag(std::slice::from_ref(&tag)) {
-                Ok(v) => stat.memberships = v.memberships,
-                // Missing membership data is reported as such; the
-                // engine mode and the PVIDs are kept.
-                Err(_) => {}
-            }
+        // Missing membership data is reported as such; the
+        // engine mode and the PVIDs are kept.
+        if let Some(tag) = membership_tag
+            && let Ok(v) = self.vlan_tag(ctx, std::slice::from_ref(&tag))
+        {
+            stat.memberships = v.memberships;
         }
         Ok(stat)
     }
 
     /// Request VLAN tags and decode the answer.
-    fn vlan_tag(&self, tags: &[u16]) -> Result<VlanStats, Error> {
-        VlanStats::decode(&self.request(tags)?)
+    fn vlan_tag(&self, ctx: &ProbeContext, tags: &[u16]) -> Result<VlanStats, Error> {
+        VlanStats::decode(&self.request(ctx, tags)?)
     }
 }
 
@@ -325,14 +627,10 @@ fn describe_request(
         .map(|t| format!("{:04x} ( {} )", t, tag_name(*t)))
         .collect::<Vec<_>>()
         .join(", ");
-    vec![
+    [
         format!(
             "NSDP query to {}:{} via {} ( attempt {}/{} )",
-            host,
-            63322,
-            if_name,
-            attempt,
-            attempts
+            host, 63322, if_name, attempt, attempts
         ),
         format!(
             "  seq={:04x} src={} dst={}",
@@ -350,18 +648,21 @@ fn describe_request(
 /// response in a human readable form.
 fn describe_tlv(tag: u16, val: &[u8]) -> String {
     match tag {
+        // The parsers are lenient about the entry length ( the firmware
+        // may truncate the response ), so a short entry is reported as
+        // unparseable instead of being indexed out of bounds.
         TAG_PORT_STATISTICS => match ResponseParser::port_stats().parse(val) {
-            Ok(((port_no, metrics), _)) => format!(
+            Ok(((port_no, metrics), _)) if metrics.len() >= 6 => format!(
                 "port {}: rx={} tx={} errors={}",
                 port_no, metrics[0], metrics[1], metrics[5]
             ),
-            Err(_) => format!("unparseable ( raw: {} )", hex_text(val)),
+            _ => format!("unparseable ( raw: {} )", hex_text(val)),
         },
         TAG_PORT_STATUS => match ResponseParser::speed_stats().parse(val) {
-            Ok(((port_no, metrics), _)) => {
+            Ok(((port_no, metrics), _)) if !metrics.is_empty() => {
                 format!("port {}: {}", port_no, link_text(metrics[0]))
             }
-            Err(_) => format!("unparseable ( raw: {} )", hex_text(val)),
+            _ => format!("unparseable ( raw: {} )", hex_text(val)),
         },
         TAG_VLAN_TYPE => match val.first() {
             Some(&mode) => format!("engine: {}", engine_text(mode)),
@@ -380,7 +681,7 @@ fn describe_tlv(tag: u16, val: &[u8]) -> String {
             }
         }
         TAG_VLAN_802_1Q_CONF => {
-            if val.len() < 4 || (val.len() - 2) % 2 != 0 {
+            if val.len() < 4 || !(val.len() - 2).is_multiple_of(2) {
                 format!("unparseable ( raw: {} )", hex_text(val))
             } else {
                 let vlan = u16::from_be_bytes([val[0], val[1]]);
@@ -404,7 +705,7 @@ fn describe_tlv(tag: u16, val: &[u8]) -> String {
                 )
             }
         }
-        _ => format!("{}", hex_text(val)),
+        _ => hex_text(val),
     }
 }
 
@@ -414,7 +715,9 @@ fn describe_tlv(tag: u16, val: &[u8]) -> String {
 fn describe_response(from: &SocketAddr, if_name: &str, raw: &[u8]) -> String {
     let mut lines = vec![format!(
         "NSDP response from {} via {} ( {} bytes )",
-        from, if_name, raw.len()
+        from,
+        if_name,
+        raw.len()
     )];
     match QueryResponse::seq(raw) {
         Some(seq) => lines.push(format!("  seq={:04x}", seq)),
@@ -447,22 +750,41 @@ fn describe_response(from: &SocketAddr, if_name: &str, raw: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::core::protocol::TAG_PORT_STATUS;
+    use crate::core::testutil::nsdp_response;
 
-    /// Build a minimal NSDP response carrying the given ( tag, value )
-    /// pairs and sequence number.
-    fn nsdp_response(seq: u16, tlvs: &[(u16, &[u8])]) -> Vec<u8> {
-        let mut buf = vec![0u8; 32];
-        buf[0] = 0x01;
-        buf[1] = 0x02;
-        buf[22..24].copy_from_slice(&seq.to_be_bytes());
-        buf[24..28].copy_from_slice(b"NSDP");
-        for (tag, body) in tlvs {
-            buf.extend_from_slice(&tag.to_be_bytes());
-            buf.extend_from_slice(&(body.len() as u16).to_be_bytes());
-            buf.extend_from_slice(body);
-        }
-        buf.extend_from_slice(&[0xff, 0xff, 0x00, 0x00]);
-        buf
+    #[test]
+    fn test_iface_priority_common_names_first() {
+        // Common physical / management names rank before the virtual
+        // interfaces of container runtimes and network plugins.
+        assert!(iface_priority("eth0") < iface_priority("cilium_net"));
+        assert!(iface_priority("eth0") < iface_priority("lxc1d966e2ab760"));
+        assert!(iface_priority("eno1") < iface_priority("veth0"));
+        assert!(iface_priority("eth0") < iface_priority("eno1"));
+        assert!(iface_priority("eno1") < iface_priority("enp1s0"));
+        assert!(iface_priority("enp1s0") < iface_priority("bond0"));
+        assert!(iface_priority("bond0") < iface_priority("wlan0"));
+        assert!(iface_priority("wlan0") < iface_priority("tun0"));
+        assert_eq!(iface_priority("br0"), iface_priority("bond0"));
+    }
+
+    #[test]
+    fn test_candidate_order_detected_first() {
+        // The interfaces that already reached a switch ( in the order of
+        // their first success ) come before everything else.
+        let detected = vec![String::from("eno1"), String::from("eth0")];
+        let eth0 = candidate_order("eth0", &detected);
+        let eno1 = candidate_order("eno1", &detected);
+        let enp1 = candidate_order("enp1s0", &detected);
+        let other = candidate_order("cilium_net", &detected);
+        assert!(eno1 < eth0, "first success stays ahead of later ones");
+        assert!(eth0 < enp1, "detected interfaces come before the rest");
+        assert!(enp1 < other, "common names come before the rest");
+
+        // Without any detected interface the order is the plain
+        // common-name order.
+        let empty: Vec<String> = Vec::new();
+        assert!(candidate_order("eth0", &empty) < candidate_order("eno1", &empty));
+        assert!(candidate_order("eno1", &empty) < candidate_order("cilium_net", &empty));
     }
 
     #[test]
@@ -485,13 +807,13 @@ mod tests {
             ],
         );
 
-        let text = describe_response(
-            &"192.168.0.1:63322".parse().unwrap(),
-            "eth0",
-            &dat,
-        );
+        let text = describe_response(&"192.168.0.1:63322".parse().unwrap(), "eth0", &dat);
 
-        assert!(text.contains("NSDP response from 192.168.0.1:63322 via eth0"), "{}", text);
+        assert!(
+            text.contains("NSDP response from 192.168.0.1:63322 via eth0"),
+            "{}",
+            text
+        );
         assert!(text.contains("  seq=1234"), "{}", text);
         for expected in [
             "1000 port statistics ( 49 bytes ): port 1: rx=1 tx=2 errors=3",
@@ -530,7 +852,9 @@ mod tests {
             text
         );
         assert!(
-            text.contains("tags: 1000 ( port statistics ), 0c00 ( port status ( link speed / duplex ) )"),
+            text.contains(
+                "tags: 1000 ( port statistics ), 0c00 ( port status ( link speed / duplex ) )"
+            ),
             "{}",
             text
         );

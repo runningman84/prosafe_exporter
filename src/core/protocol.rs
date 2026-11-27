@@ -4,10 +4,10 @@
 //! ( tag, value ) attributes, each 4 bytes of tag and length plus the
 //! value, terminated by the 0xFFFF 0x0000 marker.
 
-use anyhow::{anyhow, Error};
+use anyhow::{Error, anyhow};
 use combine::parser::byte::bytes;
 use combine::parser::byte::num::{be_u16, be_u64};
-use combine::{any, count, skip_count, Parser};
+use combine::{Parser, any, count, skip_count};
 use interfaces::HardwareAddr;
 
 // ---------------------------------------------------------------------------------------------------------------------

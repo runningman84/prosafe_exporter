@@ -13,29 +13,31 @@
 
 pub mod map_page;
 pub mod page;
+pub mod query;
 
-use crate::config::{dedupe_targets, Target};
+use crate::config::{Target, dedupe_targets};
+use crate::core::ProbeContext;
 use crate::core::map::probe_targets;
 use crate::output::prometheus::probe;
 use crate::output::web::map_page::render_web;
 use crate::output::web::page::{
     healthz_response, landing_page_response, map_page_response, probe_disabled_response,
 };
-use anyhow::{anyhow, Error as AnyhowError, Result};
-use log::{error, info, warn};
+use anyhow::{Error as AnyhowError, Result, anyhow};
 use http_body_util::Full;
+use hyper::Uri;
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::Uri;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
+use log::{error, info, warn};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use url::form_urlencoded;
 
 /// A RAII guard that decrements the active-connection counter when the
 /// connection task ends.
@@ -56,14 +58,21 @@ impl Exporter {
     /// binding an ephemeral port) together with a handle that is closed
     /// once the server thread has finished ( i.e. after a graceful
     /// shutdown triggered by SIGTERM/SIGINT ).
+    /// `ctx` is the shared probe state of the process ( the talk back
+    /// port, the interface caches, the configured default interface; see
+    /// ProbeContext ); it is shared with the one-shot map and the startup
+    /// check, so that the interfaces detected at startup are cached for
+    /// the subsequent probes.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         listen_address: &str,
         targets: Vec<Target>,
         enable_probe: Option<bool>,
-        nsdp_listen_port: u16,
         probe_vlan: bool,
         probe_timeout: Duration,
         vlan_ttl: Duration,
+        vlan_names: BTreeMap<u16, String>,
+        ctx: Arc<ProbeContext>,
     ) -> Result<(SocketAddr, std::sync::mpsc::Receiver<()>)> {
         // ":9493" binds to all interfaces; a full address ( e.g.
         // "127.0.0.1:9493" ) is accepted as well.
@@ -75,13 +84,19 @@ impl Exporter {
         // /probe lets arbitrary clients trigger probes of arbitrary targets;
         // with static targets configured it is disabled by default and has
         // to be re-enabled explicitly.
-        let enable_probe = enable_probe.unwrap_or_else(|| targets.is_empty());
+        let enable_probe = enable_probe.unwrap_or(targets.is_empty());
 
-        info!("Server starting on: {:?}", addr);
+        info!("Starting HTTP listener on: {}", addr);
         info!("Static targets: {:?}", targets);
         info!("Probe endpoint enabled: {}", enable_probe);
-        info!("NSDP listen port: {}", nsdp_listen_port);
-        info!("VLAN probe: {}", if probe_vlan { "enabled" } else { "disabled" });
+        info!(
+            "Listening for NSDP replies on UDP port: {}",
+            ctx.nsdp_listen_port()
+        );
+        info!(
+            "VLAN probe: {}",
+            if probe_vlan { "enabled" } else { "disabled" }
+        );
         info!("Probe timeout: {:.3}s", probe_timeout.as_secs_f64());
         info!("VLAN cache TTL: {:.3}s", vlan_ttl.as_secs_f64());
 
@@ -93,13 +108,20 @@ impl Exporter {
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
-                    .build() {
+                    .build()
+                {
                     Ok(runtime) => runtime,
                     Err(e) => {
                         let _ = tx.send(Err(format!("failed to create runtime: {}", e)));
                         return;
                     }
                 };
+                // The async move block would capture `ctx` by move ( and
+                // drop the shared HTTP runtime it carries from within the
+                // async context on shutdown, which panics ), so the future
+                // gets its own handle and the owned `ctx` is dropped by the
+                // closure, after the runtime has shut down.
+                let serve_ctx = Arc::clone(&ctx);
                 let result: std::result::Result<(), String> = runtime.block_on(async move {
                     let listener = TcpListener::bind(addr)
                         .await
@@ -112,10 +134,11 @@ impl Exporter {
                         listener,
                         targets,
                         enable_probe,
-                        nsdp_listen_port,
                         probe_vlan,
                         probe_timeout,
                         vlan_ttl,
+                        vlan_names,
+                        serve_ctx,
                     )
                     .await;
                     Ok(())
@@ -123,6 +146,10 @@ impl Exporter {
                 if let Err(e) = result {
                     error!("Server error: {}", e);
                 }
+                // The owned `ctx` ( and with it the shared HTTP runtime it
+                // carries ) is dropped here, on the server thread after the
+                // runtime has shut down: dropping a runtime from within an
+                // async context would panic.
                 // Tell the main thread that the server has shut down.
                 let _ = done_tx.send(());
             })?;
@@ -135,14 +162,16 @@ impl Exporter {
         Ok((bound, done_rx))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn serve(
         listener: TcpListener,
         targets: Vec<Target>,
         enable_probe: bool,
-        nsdp_listen_port: u16,
         probe_vlan: bool,
         probe_timeout: Duration,
         vlan_ttl: Duration,
+        vlan_names: BTreeMap<u16, String>,
+        ctx: Arc<ProbeContext>,
     ) {
         let mutex = Arc::new(Mutex::new(()));
         let active = Arc::new(AtomicUsize::new(0));
@@ -152,22 +181,28 @@ impl Exporter {
             let guard = ConnGuard(Arc::clone(&active));
             let stream = TokioIo::new(stream);
             let targets = targets.clone();
+            let vlan_names = vlan_names.clone();
             let mutex = Arc::clone(&mutex);
+            let ctx = Arc::clone(&ctx);
 
             tokio::spawn(async move {
                 let service = service_fn(move |req| {
                     handle_request(
                         req,
                         targets.clone(),
+                        vlan_names.clone(),
                         enable_probe,
-                        nsdp_listen_port,
                         probe_vlan,
                         probe_timeout,
                         vlan_ttl,
                         mutex.clone(),
+                        ctx.clone(),
                     )
                 });
-                if let Err(e) = http1::Builder::new().serve_connection(stream, service).await {
+                if let Err(e) = http1::Builder::new()
+                    .serve_connection(stream, service)
+                    .await
+                {
                     warn!("Connection error: {}", e);
                 }
                 drop(guard);
@@ -231,28 +266,26 @@ impl Exporter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_request(
     req: Request<Incoming>,
     targets: Vec<Target>,
+    vlan_names: BTreeMap<u16, String>,
     enable_probe: bool,
-    nsdp_listen_port: u16,
     probe_vlan: bool,
     probe_timeout: Duration,
     vlan_ttl: Duration,
     mutex: Arc<Mutex<()>>,
+    ctx: Arc<ProbeContext>,
 ) -> Result<Response<Full<Bytes>>, AnyhowError> {
     // Only GET ( and HEAD ) are meaningful for this exporter.
     if *req.method() != hyper::Method::GET && *req.method() != hyper::Method::HEAD {
-        return Ok(
-            Response::builder()
-                .status(405)
-                .header("Allow", "GET, HEAD")
-                .header("Content-Type", "text/plain; charset=utf-8")
-                .body(Full::new(Bytes::from(
-                    "method not allowed; use GET\n",
-                )))
-                .expect("static 405 response is always valid"),
-        );
+        return Ok(Response::builder()
+            .status(405)
+            .header("Allow", "GET, HEAD")
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .body(Full::new(Bytes::from("method not allowed; use GET\n")))
+            .expect("static 405 response is always valid"));
     }
 
     let uri = req.uri().clone();
@@ -320,23 +353,23 @@ async fn handle_request(
                 instance_label,
                 probe_vlan,
                 mutex,
-                nsdp_listen_port,
                 probe_timeout,
                 vlan_ttl,
+                vlan_names,
+                &ctx,
             )
         })
         .await
         .map_err(|e| anyhow!("probe task failed: {}", e))?,
-        Plan::Map {
-            targets,
-            self_url,
-        } => {
+        Plan::Map { targets, self_url } => {
             let response = tokio::task::spawn_blocking(move || {
                 map_probe(
                     &targets,
+                    vlan_names,
                     self_url,
+                    probe_vlan,
                     mutex,
-                    nsdp_listen_port,
+                    &ctx,
                     probe_timeout,
                 )
             })
@@ -354,11 +387,7 @@ async fn handle_request(
 /// carries the same name and port configuration as in /metrics.
 fn probe_targets_from_query(uri: &Uri, targets: &[Target]) -> Vec<Target> {
     uri.query()
-        .into_iter()
-        .flat_map(|query| form_urlencoded::parse(query.as_bytes()))
-        .find(|(k, _)| k.as_ref() == "target")
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(_, v)| v.into_owned())
+        .and_then(|query| query::get(query, "target").filter(|v| !v.is_empty()))
         .into_iter()
         .map(|address| {
             Target::find(targets, &address)
@@ -377,9 +406,7 @@ fn map_targets_from_query(uri: &Uri, targets: &[Target]) -> Vec<Target> {
     let raw: Vec<String> = uri
         .query()
         .into_iter()
-        .flat_map(|query| form_urlencoded::parse(query.as_bytes()))
-        .filter(|(k, _)| k.as_ref() == "target")
-        .map(|(_, v)| v.into_owned())
+        .flat_map(|query| query::get_all(query, "target"))
         .collect();
 
     let addresses: Vec<String> = raw
@@ -412,24 +439,236 @@ fn self_url(uri: &Uri) -> String {
 /// The port map of the / endpoint ( the --map option as a web page ):
 /// probe the targets and render the map as the body of a web page. The
 /// probe performs blocking UDP I/O; it is serialized with the /metrics
-/// probes ( see probe_target ) by the caller.
+/// probes ( see probe_target ) by the caller. The VLAN configuration
+/// ( the VLAN table and the VLAN topology section of the page ) is only
+/// probed when `probe_vlan` is enabled ( --probe.vlan, on by default ):
+/// with the probe disabled, no VLAN query is sent to the switches and
+/// the page carries no VLAN output.
 fn map_probe(
     targets: &[Target],
+    vlan_names: BTreeMap<u16, String>,
     self_url: String,
+    probe_vlan: bool,
     mutex: Arc<Mutex<()>>,
-    nsdp_listen_port: u16,
+    ctx: &ProbeContext,
     probe_timeout: Duration,
 ) -> Response<Full<Bytes>> {
     let _guard = mutex.lock();
-    let maps = probe_targets(targets, nsdp_listen_port, probe_timeout, true);
-    let body = render_web(&maps);
+    let maps = probe_targets(targets, ctx, probe_timeout, probe_vlan);
+    let body = render_web(&maps, &vlan_names);
     map_page_response(&body, maps.len(), &self_url)
 }
+#[cfg(test)]
+mod dump_page {
+    use crate::config::Uplink;
+    use crate::core::map::{PortMap, SwitchMap};
+    use crate::core::stats::{Duplex, Link, VlanMembership, VlanPvid, VlanStats};
+    use crate::output::web::map_page::render_web;
+    use crate::output::web::page::map_page_response;
+    use http_body_util::BodyExt;
+    use std::collections::BTreeMap;
+
+    fn pmap(
+        port: u8,
+        name: &str,
+        uplink: Option<Uplink>,
+        link: Option<Link>,
+        dup: Option<Duplex>,
+    ) -> PortMap {
+        PortMap {
+            port,
+            link,
+            duplex: dup,
+            name: Some(name.to_string()),
+            expected_speed_mbps: None,
+            expected_duplex: None,
+            expected_pvid: None,
+            expected_untagged_vlans: vec![],
+            expected_tagged_vlans: vec![],
+            uplink,
+            allow_down: false,
+            unused: false,
+        }
+    }
+
+    fn vstats(pvids: &[(u8, u16)], members: &[(u16, Vec<u8>, Vec<u8>)]) -> VlanStats {
+        VlanStats {
+            engine: Some(4),
+            pvids: pvids
+                .iter()
+                .map(|(port_no, pvid)| VlanPvid {
+                    port_no: *port_no,
+                    pvid: *pvid,
+                })
+                .collect(),
+            memberships: members
+                .iter()
+                .map(|(vlan, member_ports, tagged_ports)| VlanMembership {
+                    vlan: *vlan,
+                    member_ports: member_ports.clone(),
+                    tagged_ports: tagged_ports.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn dump_page_html() {
+        let sw1 = SwitchMap {
+            name: Some("switch-1".to_string()),
+            address: "192.168.88.11".to_string(),
+            up: true,
+            error: None,
+            ports: vec![
+                pmap(
+                    1,
+                    "PC Philipp",
+                    None,
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                ),
+                pmap(
+                    2,
+                    "Notebook Philipp",
+                    None,
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                ),
+                pmap(
+                    11,
+                    "Cubi1",
+                    None,
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                ),
+                pmap(
+                    14,
+                    "Uplink Switch 3",
+                    Some(Uplink::Internal {
+                        switch: "switch-3".to_string(),
+                        port: 8,
+                    }),
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                ),
+                pmap(
+                    15,
+                    "Uplink Switch 2",
+                    Some(Uplink::Internal {
+                        switch: "switch-2".to_string(),
+                        port: 8,
+                    }),
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                ),
+                pmap(
+                    16,
+                    "Uplink Router",
+                    Some(Uplink::External {
+                        device: "router".to_string(),
+                    }),
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                ),
+            ],
+            vlan: Some(vstats(
+                &[(1, 1), (2, 1), (11, 200), (14, 1), (15, 1), (16, 1)],
+                &[
+                    (1, vec![1, 14, 15, 16], Vec::new()),
+                    (100, vec![2, 14, 15, 16], vec![2, 14, 15, 16]),
+                    (200, vec![11], vec![]),
+                ],
+            )),
+            vlan_error: None,
+        };
+        let sw2 = SwitchMap {
+            name: Some("switch-2".to_string()),
+            address: "192.168.88.12".to_string(),
+            up: true,
+            error: None,
+            ports: vec![
+                pmap(
+                    1,
+                    "WLAN AP 1",
+                    Some(Uplink::External {
+                        device: "WLAN AP 1".to_string(),
+                    }),
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                ),
+                pmap(
+                    2,
+                    "WLAN AP 2",
+                    Some(Uplink::External {
+                        device: "WLAN AP 2".to_string(),
+                    }),
+                    Some(Link::None),
+                    None,
+                ),
+                pmap(
+                    8,
+                    "Uplink Switch 1",
+                    Some(Uplink::Internal {
+                        switch: "switch-1".to_string(),
+                        port: 15,
+                    }),
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                ),
+            ],
+            vlan: Some(vstats(
+                &[(8, 1)],
+                &[(1, vec![8], Vec::new()), (100, vec![8], vec![8])],
+            )),
+            vlan_error: None,
+        };
+        let sw3 = SwitchMap {
+            name: Some("switch-3".to_string()),
+            address: "192.168.88.13".to_string(),
+            up: true,
+            error: None,
+            ports: vec![
+                pmap(
+                    7,
+                    "IP Phone",
+                    None,
+                    Some(Link::Speed100Mbps),
+                    Some(Duplex::Full),
+                ),
+                pmap(
+                    8,
+                    "Uplink Switch 1",
+                    Some(Uplink::Internal {
+                        switch: "switch-1".to_string(),
+                        port: 14,
+                    }),
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                ),
+            ],
+            vlan: Some(vstats(
+                &[(7, 200), (8, 1)],
+                &[
+                    (1, vec![8], Vec::new()),
+                    (100, vec![8], vec![8]),
+                    (200, vec![7], vec![]),
+                ],
+            )),
+            vlan_error: None,
+        };
+        let maps = vec![sw1, sw2, sw3];
+        let body = render_web(&maps, &BTreeMap::new());
+        let response = map_page_response(&body, maps.len(), "/");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        std::fs::write("/tmp/page.html", bytes).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::Duplex;
-    use crate::output::prometheus::render_metrics_response;
+    use crate::output::prometheus::{drop_cached_vlan, render_metrics_response};
     use prometheus::{GaugeVec, Opts, Registry};
 
     async fn body_of<B>(response: Response<B>) -> String
@@ -451,26 +690,10 @@ mod tests {
             .to_string()
     }
 
-    /// The tests that run a fake switch on UDP port 63322 are serialized
-    /// so that they do not collide on the port.
-    static FAKE_SWITCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Build a minimal NSDP response with the given sequence number and
-    /// ( tag, value ) pairs.
-    fn nsdp_response(seq: u16, tlvs: &[(u16, &[u8])]) -> Vec<u8> {
-        let mut buf = vec![0u8; 32];
-        buf[0] = 0x01;
-        buf[1] = 0x02;
-        buf[22..24].copy_from_slice(&seq.to_be_bytes());
-        buf[24..28].copy_from_slice(b"NSDP");
-        for (tag, body) in tlvs {
-            buf.extend_from_slice(&tag.to_be_bytes());
-            buf.extend_from_slice(&(body.len() as u16).to_be_bytes());
-            buf.extend_from_slice(body);
-        }
-        buf.extend_from_slice(&[0xff, 0xff, 0x00, 0x00]);
-        buf
-    }
+    /// The fake switch helpers ( the NSDP response builder, the lock
+    /// that serializes the tests that run a fake switch on UDP port
+    /// 63322 ) are shared with the other test modules.
+    use crate::core::testutil::{FAKE_SWITCH_LOCK, nsdp_response};
 
     /// Start a test server with the default probe timeout on an ephemeral
     /// port and return its address.
@@ -502,14 +725,16 @@ mod tests {
         probe_vlan: bool,
         vlan_ttl: Duration,
     ) -> SocketAddr {
+        let ctx = Arc::new(ProbeContext::new(nsdp_listen_port));
         let (addr, _done) = Exporter::start(
             listen,
             targets,
             enable_probe,
-            nsdp_listen_port,
             probe_vlan,
             Duration::from_secs(1),
             vlan_ttl,
+            BTreeMap::new(),
+            ctx,
         )
         .unwrap();
         addr
@@ -674,7 +899,11 @@ mod tests {
         // started" block, navigation links, no forms ).
         assert!(body.contains("No static targets"), "{}", body);
         assert!(body.contains(r#"<div class="md">"#), "{}", body);
-        assert!(body.contains(r#"<a href="/metrics">Metrics</a>"#), "{}", body);
+        assert!(
+            body.contains(r#"<a href="/metrics">Metrics</a>"#),
+            "{}",
+            body
+        );
         assert!(!body.contains("<form"), "{}", body);
     }
 
@@ -751,10 +980,7 @@ mod tests {
     async fn test_metrics_with_multiple_static_targets() {
         let addr = start_test_server(
             ":0",
-            vec![
-                "127.0.0.1:lo2".to_string(),
-                "127.0.0.1:lo3".to_string(),
-            ],
+            vec!["127.0.0.1:lo2".to_string(), "127.0.0.1:lo3".to_string()],
             None,
             63403,
             false,
@@ -789,8 +1015,17 @@ mod tests {
         assert!(body.contains(r#"prosafe_up{instance="127.0.0.1:lo2",switch=""} 0"#));
     }
 
+    // The fake switch must stay bound ( and answering ) while the request
+    // is in flight, so the test lock is held across the await points.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_metrics_with_named_target_reports_names_and_expected_speed() {
+        // Serialized with the fake switch tests, and with the VLAN cache
+        // cleared, so that the pvid label of the unreachable switch stays
+        // empty ( the cache of a parallel test would serve a PVID ).
+        let _fake_switch_lock = FAKE_SWITCH_LOCK.lock().unwrap();
+        drop_cached_vlan("127.0.0.1:lo");
+
         // lo exists ( but has no switch behind it ), so the probe finishes
         // quickly and reports the instance as down.
         let mut ports = std::collections::BTreeMap::new();
@@ -828,8 +1063,14 @@ mod tests {
             ports,
         }];
 
-        let addr =
-            start_test_server_with_targets(":0", targets, None, 63410, false, Duration::from_secs(900));
+        let addr = start_test_server_with_targets(
+            ":0",
+            targets,
+            None,
+            63410,
+            false,
+            Duration::from_secs(900),
+        );
 
         let response = get(&addr, "/metrics").await;
 
@@ -839,22 +1080,24 @@ mod tests {
         // The expected link speed is config, not observation: it is
         // reported even though the switch is unreachable. Only the port
         // with a configured speed gets a sample.
-        assert!(body.contains(r#"prosafe_expected_link_speed{instance="127.0.0.1:lo",port="1",port_name="uplink",switch="test-switch"} 10000"#));
+        // The switch is unreachable, so the pvid label is empty ( the
+        // PVID label comes from the switch, not from the config file ).
+        assert!(body.contains(r#"prosafe_expected_link_speed{instance="127.0.0.1:lo",port="1",port_name="uplink",pvid="",switch="test-switch"} 10000"#));
         assert!(!body.contains(r#"prosafe_expected_link_speed{instance="127.0.0.1:lo",port="2""#));
-        assert!(body.contains(r#"prosafe_expected_link_duplex{instance="127.0.0.1:lo",port="1",port_name="uplink",switch="test-switch"} 1"#));
-        assert!(body.contains(r#"prosafe_expected_link_duplex{instance="127.0.0.1:lo",port="2",port_name="rack",switch="test-switch"} 0"#));
+        assert!(body.contains(r#"prosafe_expected_link_duplex{instance="127.0.0.1:lo",port="1",port_name="uplink",pvid="",switch="test-switch"} 1"#));
+        assert!(body.contains(r#"prosafe_expected_link_duplex{instance="127.0.0.1:lo",port="2",port_name="rack",pvid="",switch="test-switch"} 0"#));
         // The allow_down flag is config, not observation: it is reported
         // ( with value 1 ) for the marked port only.
-        assert!(body.contains(r#"prosafe_port_allow_down{instance="127.0.0.1:lo",port="2",port_name="rack",switch="test-switch"} 1"#));
+        assert!(body.contains(r#"prosafe_port_allow_down{instance="127.0.0.1:lo",port="2",port_name="rack",pvid="",switch="test-switch"} 1"#));
         assert!(!body.contains(r#"prosafe_port_allow_down{instance="127.0.0.1:lo",port="1""#));
         // The expected PVID and the expected VLAN membership are config,
         // not observation: one sample per configured ( port, vlan ) pair.
-        assert!(body.contains(r#"prosafe_expected_port_pvid{instance="127.0.0.1:lo",port="1",port_name="uplink",switch="test-switch"} 1"#));
+        assert!(body.contains(r#"prosafe_expected_port_pvid{instance="127.0.0.1:lo",port="1",port_name="uplink",pvid="",switch="test-switch"} 1"#));
         assert!(!body.contains(r#"prosafe_expected_port_pvid{instance="127.0.0.1:lo",port="2""#));
-        assert!(body.contains(r#"prosafe_expected_port_vlan_untagged{instance="127.0.0.1:lo",port="1",port_name="uplink",switch="test-switch",vlan="1"} 1"#));
-        assert!(body.contains(r#"prosafe_expected_port_vlan_tagged{instance="127.0.0.1:lo",port="1",port_name="uplink",switch="test-switch",vlan="100"} 1"#));
-        assert!(body.contains(r#"prosafe_expected_port_vlan_tagged{instance="127.0.0.1:lo",port="1",port_name="uplink",switch="test-switch",vlan="200"} 1"#));
-        assert!(body.contains(r#"prosafe_port_unused{instance="127.0.0.1:lo",port="2",port_name="rack",switch="test-switch"} 1"#));
+        assert!(body.contains(r#"prosafe_expected_port_vlan_untagged{instance="127.0.0.1:lo",port="1",port_name="uplink",pvid="",switch="test-switch",vlan="1"} 1"#));
+        assert!(body.contains(r#"prosafe_expected_port_vlan_tagged{instance="127.0.0.1:lo",port="1",port_name="uplink",pvid="",switch="test-switch",vlan="100"} 1"#));
+        assert!(body.contains(r#"prosafe_expected_port_vlan_tagged{instance="127.0.0.1:lo",port="1",port_name="uplink",pvid="",switch="test-switch",vlan="200"} 1"#));
+        assert!(body.contains(r#"prosafe_port_unused{instance="127.0.0.1:lo",port="2",port_name="rack",pvid="",switch="test-switch"} 1"#));
         assert!(!body.contains(r#"prosafe_port_unused{instance="127.0.0.1:lo",port="1""#));
         assert!(body.ends_with("# EOF\n"));
     }
@@ -882,23 +1125,38 @@ mod tests {
             ports,
         }];
 
-        let addr =
-            start_test_server_with_targets(":0", targets, Some(true), 63411, false, Duration::from_secs(900));
+        let addr = start_test_server_with_targets(
+            ":0",
+            targets,
+            Some(true),
+            63411,
+            false,
+            Duration::from_secs(900),
+        );
 
         let response = get(&addr, "/probe?target=127.0.0.1:lo2").await;
 
         assert_eq!(response.status(), 200);
         let body = body_of(response).await;
         assert!(body.contains(r#"prosafe_up{switch="named"} 0"#));
-        assert!(body.contains(r#"prosafe_expected_link_speed{port="1",port_name="uplink",switch="named"} 1000"#));
-        assert!(body.contains(r#"prosafe_expected_link_duplex{port="1",port_name="uplink",switch="named"} 1"#));
+        assert!(body.contains(
+            r#"prosafe_expected_link_speed{port="1",port_name="uplink",pvid="",switch="named"} 1000"#
+        ));
+        assert!(body.contains(
+            r#"prosafe_expected_link_duplex{port="1",port_name="uplink",pvid="",switch="named"} 1"#
+        ));
         assert!(body.ends_with("# EOF\n"));
     }
 
     #[tokio::test]
     async fn test_probe_can_be_reenabled_with_static_targets() {
-        let addr =
-            start_test_server(":0", vec!["127.0.0.1:lo2".to_string()], Some(true), 63405, false);
+        let addr = start_test_server(
+            ":0",
+            vec!["127.0.0.1:lo2".to_string()],
+            Some(true),
+            63405,
+            false,
+        );
 
         let response = get(&addr, "/probe?target=127.0.0.1:lo2").await;
 
@@ -929,14 +1187,29 @@ mod tests {
         // The port map of the ( down ) static target as a switch
         // section, with the DOWN badge, the page header ( probe
         // timestamp, navigation links ) and no forms.
-        assert!(body.contains(r#"<section class="switch card down""#), "{}", body);
+        assert!(
+            body.contains(r#"<section class="switch card down""#),
+            "{}",
+            body
+        );
         assert!(body.contains("127.0.0.1:lo2"), "{}", body);
-        assert!(body.contains(r#"<span class="badge down">DOWN</span>"#), "{}", body);
+        assert!(
+            body.contains(r#"<span class="badge down">DOWN</span>"#),
+            "{}",
+            body
+        );
         assert!(body.contains(r#"<span id="probed-at">"#), "{}", body);
-        assert!(body.contains(r#"<a href="/metrics">Metrics</a>"#), "{}", body);
+        assert!(
+            body.contains(r#"<a href="/metrics">Metrics</a>"#),
+            "{}",
+            body
+        );
         assert!(!body.contains("<form"), "{}", body);
     }
 
+    // The fake switch must stay bound ( and answering ) while the request
+    // is in flight, so the test lock is held across the await points.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_root_map_page_shows_the_link_states() {
         let _fake_switch_lock = FAKE_SWITCH_LOCK.lock().unwrap();
@@ -951,10 +1224,83 @@ mod tests {
         // section carries the name and the address, the port cell is
         // colored by its link state, the chips summarize the states.
         assert!(body.contains(">unnamed switch</a>"), "{}", body);
-        assert!(body.contains(r#"<code class="switch-addr">127.0.0.1:lo</code>"#), "{}", body);
-        assert!(body.contains(r#"<div class="port st-1g" title=""#), "{}", body);
-        assert!(body.contains(r#"<span class="port-state">1G/f</span>"#), "{}", body);
+        assert!(
+            body.contains(r#"<code class="switch-addr">127.0.0.1:lo</code>"#),
+            "{}",
+            body
+        );
+        assert!(
+            body.contains(r#"<div class="port st-1g" title=""#),
+            "{}",
+            body
+        );
+        assert!(
+            body.contains(r#"<span class="port-state">1G/f</span>"#),
+            "{}",
+            body
+        );
         assert!(body.contains("1/1 ports up"), "{}", body);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // Wait for the fake switch to stop ( and release the UDP port ).
+        let _ = fake_switch.await;
+    }
+
+    // The fake switch must stay bound ( and answering ) while the request
+    // is in flight, so the test lock is held across the await points.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn test_root_map_page_shows_the_vlan_table_when_enabled() {
+        let _fake_switch_lock = FAKE_SWITCH_LOCK.lock().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        // The map page probes the link state and the VLAN configuration
+        // ( engine mode and PVIDs, then the membership ): three requests.
+        let fake_switch = start_fake_vlan_switch(63427, 3, &requests).await;
+
+        let addr = start_test_server(":0", vec!["127.0.0.1:lo".to_string()], None, 63427, true);
+
+        let body = body_of(get(&addr, "/").await).await;
+        assert!(
+            body.contains(r#"<div class="port st-1g" title=""#),
+            "{}",
+            body
+        );
+        // The VLAN table of the switch ( engine 3: 802.1Q basic ): port 1
+        // carries PVID 1, untagged VLAN 1 and tagged VLAN 100.
+        assert!(body.contains("vlans ( engine:"), "{}", body);
+        assert!(
+            body.contains(r#"<tr><td>1</td><td></td><td>1</td><td>1</td><td>100</td></tr>"#),
+            "{}",
+            body
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+
+        // Wait for the fake switch to stop ( and release the UDP port ).
+        let _ = fake_switch.await;
+    }
+
+    // The fake switch must stay bound ( and answering ) while the request
+    // is in flight, so the test lock is held across the await points.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn test_root_map_page_skips_the_vlan_probe_when_disabled() {
+        let _fake_switch_lock = FAKE_SWITCH_LOCK.lock().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        // The map page probes the link state only ( the VLAN probe is
+        // disabled ): the fake switch answers exactly one request.
+        let fake_switch = start_fake_vlan_switch(63428, 1, &requests).await;
+
+        let addr = start_test_server(":0", vec!["127.0.0.1:lo".to_string()], None, 63428, false);
+
+        let body = body_of(get(&addr, "/").await).await;
+        assert!(
+            body.contains(r#"<div class="port st-1g" title=""#),
+            "{}",
+            body
+        );
+        // No VLAN table, no VLAN topology section, no VLAN legend.
+        assert!(!body.contains("vlans"), "{}", body);
+        assert!(!body.contains("VLAN topology"), "{}", body);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
         // Wait for the fake switch to stop ( and release the UDP port ).
@@ -963,13 +1309,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_root_maps_the_targets_of_the_query() {
-        let addr = start_test_server(
-            ":0",
-            vec!["10.9.9.1:lo2".to_string()],
-            None,
-            63423,
-            false,
-        );
+        let addr = start_test_server(":0", vec!["10.9.9.1:lo2".to_string()], None, 63423, false);
 
         // ?target= ( comma-separated, like --target ) maps the given
         // target(s) instead of the static targets.
@@ -1030,11 +1370,11 @@ mod tests {
             Duration::from_secs(900),
         );
 
-        // The page embeds the mermaid source of the topology and
+        // The page embeds the mermaid source of the link topology and
         // renders it client-side ( no topo selection in the UI ).
         let body = body_of(get(&addr, "/").await).await;
         assert!(
-            body.contains("topology: 0 internal link(s), 1 external link(s)"),
+            body.contains("link topology: 0 internal link(s), 1 external link(s)"),
             "{}",
             body
         );
@@ -1042,17 +1382,24 @@ mod tests {
         assert!(body.contains("*router"), "{}", body);
         assert!(
             body.contains(
-                r#"<pre id="topo-mermaid-src" class="code mermaid-src" data-target="topo-diagram">"#
+                r#"<pre id="link-topo-mermaid-src" class="code mermaid-src" data-target="link-topo-diagram">"#
             ),
             "{}",
             body
         );
-        assert!(body.contains("https://mermaid.live/edit#base64:"), "{}", body);
+        assert!(
+            body.contains("https://mermaid.live/edit#base64:"),
+            "{}",
+            body
+        );
         // ?topo= is no longer a web parameter: it is ignored.
         let body = body_of(get(&addr, "/?topo=list").await).await;
         assert!(body.contains("graph LR"), "{}", body);
     }
 
+    // The fake switch must stay bound ( and answering ) while the request
+    // is in flight, so the test lock is held across the await points.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_metrics_reports_vlan_stats_when_enabled() {
         let _fake_switch_lock = FAKE_SWITCH_LOCK.lock().unwrap();
@@ -1063,35 +1410,38 @@ mod tests {
         let requests = Arc::new(AtomicUsize::new(0));
         let fake_switch = start_fake_vlan_switch(63412, 4, &requests).await;
 
-        let addr = start_test_server(
-            ":0",
-            vec!["127.0.0.1:lo".to_string()],
-            None,
-            63412,
-            true,
-        );
+        let addr = start_test_server(":0", vec!["127.0.0.1:lo".to_string()], None, 63412, true);
 
         let response = get(&addr, "/metrics").await;
 
         assert_eq!(response.status(), 200);
         let body = body_of(response).await;
         assert!(body.contains(r#"prosafe_up{instance="127.0.0.1:lo",switch=""} 1"#));
-        assert!(body.contains(r#"prosafe_link_speed{instance="127.0.0.1:lo",port="1",port_name="",switch=""} 1000"#));
-        assert!(body.contains(r#"prosafe_link_duplex{instance="127.0.0.1:lo",port="1",port_name="",switch=""} 1"#));
+        assert!(body.contains(
+            r#"prosafe_link_speed{instance="127.0.0.1:lo",port="1",port_name="",pvid="1",switch=""} 1000"#
+        ));
+        assert!(body.contains(
+            r#"prosafe_link_duplex{instance="127.0.0.1:lo",port="1",port_name="",pvid="1",switch=""} 1"#
+        ));
         assert!(body.contains(r#"prosafe_vlan_engine{instance="127.0.0.1:lo",switch=""} 3"#));
-        assert!(body.contains(r#"prosafe_port_pvid{instance="127.0.0.1:lo",port="1",port_name="",switch=""} 1"#));
-        assert!(body.contains(r#"prosafe_port_vlan_untagged{instance="127.0.0.1:lo",port="1",port_name="",switch="",vlan="1"} 1"#));
-        assert!(body.contains(r#"prosafe_port_vlan_tagged{instance="127.0.0.1:lo",port="1",port_name="",switch="",vlan="100"} 1"#));
+        assert!(body.contains(
+            r#"prosafe_port_pvid{instance="127.0.0.1:lo",port="1",port_name="",pvid="1",switch=""} 1"#
+        ));
+        assert!(body.contains(r#"prosafe_port_vlan_untagged{instance="127.0.0.1:lo",port="1",port_name="",pvid="1",switch="",vlan="1"} 1"#));
+        assert!(body.contains(r#"prosafe_port_vlan_tagged{instance="127.0.0.1:lo",port="1",port_name="",pvid="1",switch="",vlan="100"} 1"#));
         // Port 1 is a tagged ( not untagged ) member of VLAN 100.
-        assert!(!body.contains(r#"prosafe_port_vlan_untagged{instance="127.0.0.1:lo",port="1",port_name="",switch="",vlan="100"}"#));
+        assert!(!body.contains(r#"prosafe_port_vlan_untagged{instance="127.0.0.1:lo",port="1",port_name="",pvid="1",switch="",vlan="100"}"#));
         // Port 1 is not a tagged member of VLAN 1.
-        assert!(!body.contains(r#"prosafe_port_vlan_tagged{instance="127.0.0.1:lo",port="1",port_name="",switch="",vlan="1"}"#));
+        assert!(!body.contains(r#"prosafe_port_vlan_tagged{instance="127.0.0.1:lo",port="1",port_name="",pvid="1",switch="",vlan="1"}"#));
         assert!(body.ends_with("# EOF\n"));
 
         // Wait for the fake switch to stop ( and release the UDP port ).
         let _ = fake_switch.await;
     }
 
+    // The fake switch must stay bound ( and answering ) while the request
+    // is in flight, so the test lock is held across the await points.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_vlan_stats_are_cached_between_scrapes() {
         let _fake_switch_lock = FAKE_SWITCH_LOCK.lock().unwrap();
@@ -1113,22 +1463,29 @@ mod tests {
         let body = body_of(get(&addr, "/metrics").await).await;
         assert!(body.contains(r#"prosafe_up{instance="127.0.9.1:lo",switch=""} 1"#));
         assert!(body.contains(r#"prosafe_vlan_engine{instance="127.0.9.1:lo",switch=""} 3"#));
-        assert!(body.contains(r#"prosafe_port_pvid{instance="127.0.9.1:lo",port="1",port_name="",switch=""} 1"#));
-        assert!(body.contains(r#"prosafe_port_vlan_tagged{instance="127.0.9.1:lo",port="1",port_name="",switch="",vlan="100"} 1"#));
+        assert!(body.contains(
+            r#"prosafe_port_pvid{instance="127.0.9.1:lo",port="1",port_name="",pvid="1",switch=""} 1"#
+        ));
+        assert!(body.contains(r#"prosafe_port_vlan_tagged{instance="127.0.9.1:lo",port="1",port_name="",pvid="1",switch="",vlan="100"} 1"#));
         assert_eq!(requests.load(Ordering::SeqCst), 4);
 
         // Second scrape: the cached VLAN data is used; only the port
         // statistics and the link speed are re-probed.
         let body = body_of(get(&addr, "/metrics").await).await;
         assert!(body.contains(r#"prosafe_vlan_engine{instance="127.0.9.1:lo",switch=""} 3"#));
-        assert!(body.contains(r#"prosafe_port_pvid{instance="127.0.9.1:lo",port="1",port_name="",switch=""} 1"#));
-        assert!(body.contains(r#"prosafe_port_vlan_tagged{instance="127.0.9.1:lo",port="1",port_name="",switch="",vlan="100"} 1"#));
+        assert!(body.contains(
+            r#"prosafe_port_pvid{instance="127.0.9.1:lo",port="1",port_name="",pvid="1",switch=""} 1"#
+        ));
+        assert!(body.contains(r#"prosafe_port_vlan_tagged{instance="127.0.9.1:lo",port="1",port_name="",pvid="1",switch="",vlan="100"} 1"#));
         assert_eq!(requests.load(Ordering::SeqCst), 6);
 
         // Wait for the fake switch to stop ( and release the UDP port ).
         let _ = fake_switch.await;
     }
 
+    // The fake switch must stay bound ( and answering ) while the request
+    // is in flight, so the test lock is held across the await points.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_vlan_stats_are_reprobed_after_the_ttl() {
         let _fake_switch_lock = FAKE_SWITCH_LOCK.lock().unwrap();
@@ -1159,13 +1516,21 @@ mod tests {
         let _ = fake_switch.await;
     }
 
+    // The fake switch must stay bound ( and answering ) while the request
+    // is in flight, so the test lock is held across the await points.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_missing_reply_is_retried() {
         let _fake_switch_lock = FAKE_SWITCH_LOCK.lock().unwrap();
+        // The VLAN cache is shared between the tests; clear the entry so
+        // that the pvid label of this target stays empty.
+        drop_cached_vlan("127.0.0.1:lo");
 
         // A fake switch that drops the first port statistics request and
         // answers the retransmission.
-        let listener = tokio::net::UdpSocket::bind("127.0.0.1:63322").await.unwrap();
+        let listener = tokio::net::UdpSocket::bind("127.0.0.1:63322")
+            .await
+            .unwrap();
         tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             let mut seen = 0;
@@ -1194,30 +1559,33 @@ mod tests {
             }
         });
 
-        let addr = start_test_server(
-            ":0",
-            vec!["127.0.0.1:lo".to_string()],
-            None,
-            63418,
-            false,
-        );
+        let addr = start_test_server(":0", vec!["127.0.0.1:lo".to_string()], None, 63418, false);
 
         let response = get(&addr, "/metrics").await;
         let body = body_of(response).await;
-        // The retransmission was answered: the switch counts as up.
+        // The retransmission was answered: the switch counts as up. The
+        // VLAN probe is off in this test, so the pvid label is empty.
         assert!(body.contains(r#"prosafe_up{instance="127.0.0.1:lo",switch=""} 1"#));
-        assert!(body.contains(r#"prosafe_receive_bytes_total{instance="127.0.0.1:lo",port="1",port_name="",switch=""} 1"#));
+        assert!(body.contains(r#"prosafe_receive_bytes_total{instance="127.0.0.1:lo",port="1",port_name="",pvid="",switch=""} 1"#));
     }
 
+    // The fake switch must stay bound ( and answering ) while the request
+    // is in flight, so the test lock is held across the await points.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_probe_ignores_response_with_wrong_seq() {
         let _fake_switch_lock = FAKE_SWITCH_LOCK.lock().unwrap();
+        // The VLAN cache is shared between the tests; clear the entry so
+        // that the pvid label of this target stays empty.
+        drop_cached_vlan("127.0.0.1:lo");
 
         // A fake switch that answers every NSDP request twice: first with a
         // response carrying a foreign sequence number ( e.g. retransmissions
         // of a previously probed switch ), then with the matching one. The
         // exporter must skip the foreign reply and accept the matching one.
-        let listener = tokio::net::UdpSocket::bind("127.0.0.1:63322").await.unwrap();
+        let listener = tokio::net::UdpSocket::bind("127.0.0.1:63322")
+            .await
+            .unwrap();
         tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             let mut answered = 0;
@@ -1258,9 +1626,9 @@ mod tests {
         assert_eq!(response.status(), 200);
         let body = body_of(response).await;
         assert!(body.contains(r#"prosafe_up{instance="127.0.0.1:lo",switch=""} 1"#));
-        assert!(body.contains(r#"prosafe_receive_bytes_total{instance="127.0.0.1:lo",port="1",port_name="",switch=""} 1"#));
-        assert!(body.contains(r#"prosafe_transmit_bytes_total{instance="127.0.0.1:lo",port="1",port_name="",switch=""} 2"#));
-        assert!(body.contains(r#"prosafe_error_packets_total{instance="127.0.0.1:lo",port="1",port_name="",switch=""} 3"#));
+        assert!(body.contains(r#"prosafe_receive_bytes_total{instance="127.0.0.1:lo",port="1",port_name="",pvid="",switch=""} 1"#));
+        assert!(body.contains(r#"prosafe_transmit_bytes_total{instance="127.0.0.1:lo",port="1",port_name="",pvid="",switch=""} 2"#));
+        assert!(body.contains(r#"prosafe_error_packets_total{instance="127.0.0.1:lo",port="1",port_name="",pvid="",switch=""} 3"#));
         // The fake switch answers the link status request with port
         // statistics data: the tag does not match, so no link speed and
         // ( VLAN probing being off ) no VLAN metrics are reported.
@@ -1306,7 +1674,9 @@ mod tests {
         assert!(body.contains("# TYPE process_start_time_seconds gauge"));
         assert!(body.contains("process_start_time_seconds "));
         assert!(body.contains("# TYPE prosafe_probe_duration_seconds gauge"));
-        assert!(body.contains(r#"prosafe_probe_duration_seconds{instance="192.0.2.1:lo2",switch=""}"#));
+        assert!(
+            body.contains(r#"prosafe_probe_duration_seconds{instance="192.0.2.1:lo2",switch=""}"#)
+        );
         assert!(body.ends_with("# EOF\n"));
     }
 }

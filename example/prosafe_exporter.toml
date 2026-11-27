@@ -16,9 +16,9 @@
 #   prosafe_link_duplex != prosafe_expected_link_duplex
 #
 # The observed VLAN metrics ( engine mode, PVIDs, untagged / tagged
-# port membership ) are probed when the exporter runs with
-# --probe.vlan and are cached for --probe.vlan-ttl seconds ( 900 by
-# default ). The expected VLAN configuration of a port ( expected_pvid,
+# port membership ) are probed by default ( the single switch
+# --probe.vlan is on; --probe.vlan=false sends no VLAN query at all )
+# and are cached for --probe.vlan-ttl seconds ( 900 by default ). The expected VLAN configuration of a port ( expected_pvid,
 # expected_untagged_vlans, expected_tagged_vlans ) is config driven and
 # is exposed as prosafe_expected_port_pvid and
 # prosafe_expected_port_vlan_untagged / prosafe_expected_port_vlan_tagged,
@@ -80,3 +80,12 @@ name = "server"
 expected_pvid = 10
 expected_untagged_vlans = [ 10 ]
 expected_tagged_vlans = [ 100 ]
+
+# The human readable names of the VLANs ( optional ): the key is the
+# VLAN ID ( 1-4094 ), the value the name. The name is shown in the VLAN
+# topology section of the --map output ( "vlan 100 (VoIP)" ) and in the
+# graph formats ( "VLAN 100 (VoIP)" ), and is exposed as the vlan_name
+# label of prosafe_vlan_segments ( empty when the VLAN is unnamed ).
+[vlans]
+10 = "servers"
+100 = "VoIP"

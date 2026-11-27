@@ -2,83 +2,57 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*.*.*'
+    branches: [main]
+
+permissions:
+  contents: write
+  packages: write
+  pull-requests: write
+  id-token: write
 
 jobs:
-  build:
+  test:
+    name: Test
+    uses: ./.github/workflows/test.yml
+    with:
+      fetch-depth: 0
 
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macOS-latest, windows-latest]
-        rust: [stable]
-
-    runs-on: ${{ matrix.os }}
-
+  release:
+    name: Release
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      pull-requests: write
+      id-token: write
+    outputs:
+      released: ${{ steps.release.outputs.released }}
+      version: ${{ steps.release.outputs.version }}
     steps:
     - name: Checkout
       uses: actions/checkout@v4
-    - name: Setup Rust
-      uses: dtolnay/rust-toolchain@master
       with:
-        toolchain: ${{ matrix.rust }}
-    - name: Setup MUSL
-      if: matrix.os == 'ubuntu-latest'
-      run: |
-        rustup target add x86_64-unknown-linux-musl
-        sudo apt-get -qq install musl-tools
-    - name: Build for linux
-      if: matrix.os == 'ubuntu-latest'
-      run: make release_lnx
-    - name: Build for macOS
-      if: matrix.os == 'macOS-latest'
-      run: make release_mac
-    - name: Install Windows build tools
-      if: matrix.os == 'windows-latest'
-      run: choco install -y mingw zip
-    - name: Build for Windows
-      if: matrix.os == 'windows-latest'
-      shell: pwsh
-      run: |
-        $env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User')
-        make release_win
+        fetch-depth: 0
+        token: ${{ secrets.GITHUB_TOKEN }}
+
     - name: Release
-      uses: softprops/action-gh-release@v2
-      with:
-        files: '*.zip'
+      uses: cycjimmy/semantic-release-action@v4
+      id: release
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  build-and-push-docker:
-    runs-on: ubuntu-latest
+      with:
+        working_directory: .github/semantic-release
+        extra_plugins: |
+          @semantic-release/changelog@6
+          @semantic-release/exec@6
+          @semantic-release/git@10
+          @semantic-release/github@10
 
-    permissions:
-      contents: read
-      packages: write
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Log in to GHCR
-        uses: docker/login-action@v2
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GHCR_TOKEN }}
-      - name: Extract tag version
-        id: get_version
-        run: echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
-      - name: Build and tag Docker image
-        run: |
-          IMAGE_NAME=ghcr.io/${{ github.repository_owner }}/prosafe_exporter
-          VERSION_TAG=${{ env.version }}
-
-          echo "Building Docker image with tags: ${VERSION_TAG} and latest"
-          docker build -t $IMAGE_NAME:$VERSION_TAG -t $IMAGE_NAME:latest .
-      - name: Push Docker image to GHCR
-        run: |
-          IMAGE_NAME=ghcr.io/${{ github.repository_owner }}/prosafe_exporter
-          VERSION_TAG=${{ env.version }}
-
-          echo "Pushing Docker image tags: ${VERSION_TAG} and latest"
-          docker push $IMAGE_NAME:$VERSION_TAG
-          docker push $IMAGE_NAME:latest
+  publish:
+    name: Build and Publish
+    needs: release
+    if: ${{ needs.release.outputs.released == 'true' }}
+    uses: ./.github/workflows/publish.yml
+    secrets:
+      GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}

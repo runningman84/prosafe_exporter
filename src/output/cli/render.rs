@@ -12,7 +12,7 @@ pub mod ansi {
     pub const RESET: &str = "\u{1b}[0m";
 }
 
-use crate::core::map::{state_text, PortMap};
+use crate::core::map::{PortMap, state_text};
 use crate::core::stats::Link;
 
 /// The ANSI color of a port state ( None: no color, e.g. unknown ).
@@ -91,11 +91,14 @@ pub fn grid(ports: &[PortMap], switch_up: bool, colored: bool) -> String {
         let cells: Vec<String> = ports
             .iter()
             .map(|p| {
-                let mut text = state_text(p);
+                let mut text = state_text(p.link, p.duplex);
                 if p.is_mismatch(switch_up) {
                     text.insert(0, '!');
                 }
-                paint(if colored { state_color(p.link) } else { None }, &fit(&text, W))
+                paint(
+                    if colored { state_color(p.link) } else { None },
+                    &fit(&text, W),
+                )
             })
             .collect();
         let mut line = String::with_capacity(2 + n * (W + 1));
@@ -122,23 +125,26 @@ pub fn grid(ports: &[PortMap], switch_up: bool, colored: bool) -> String {
     out
 }
 
-/// The legend below the table: the configured port names, wrapped into a
-/// few columns ( column-major, so the port numbers ascend from top to
-/// bottom ).
+/// The legend below the table: the configured port names ( a port
+/// marked unused without a name keeps an empty name and only the
+/// ` ( unused )` note, so its number is not missing from the list ),
+/// wrapped into a few columns ( column-major, so the port numbers
+/// ascend from top to bottom ).
 pub fn legend(ports: &[PortMap]) -> Vec<String> {
     let entries: Vec<String> = ports
         .iter()
-        .filter(|p| p.name.is_some())
+        .filter(|p| p.name.is_some() || p.unused)
         .map(|p| {
-            let name = p.name.as_ref().unwrap();
-            let mut suffix = String::new();
+            // An unused port without a name keeps an empty name; the
+            // notes ( allow_down / unused ) carry the information.
+            let mut text = p.name.clone().unwrap_or_default();
             if p.allow_down {
-                suffix.push_str(" ( allow_down )");
+                text.push_str(" ( allow_down )");
             }
             if p.unused {
-                suffix.push_str(" ( unused )");
+                text.push_str(" ( unused )");
             }
-            format!("{:>2}  {}{}", p.port, name, suffix)
+            format!("{:>2}  {}", p.port, text)
         })
         .collect();
     if entries.is_empty() {
@@ -229,7 +235,8 @@ mod tests {
     use super::*;
     use crate::core::map::{PortMap, SwitchMap};
     use crate::core::stats::{Duplex, Link};
-    use crate::output::cli::{render_with, TopoFormat};
+    use crate::output::cli::{TopoFormat, render_with};
+    use std::collections::BTreeMap;
 
     fn port(port: u8, link: Option<Link>, duplex: Option<Duplex>, name: Option<&str>) -> PortMap {
         PortMap {
@@ -282,7 +289,10 @@ mod tests {
             port(5, None, None, None),
         ];
         assert_eq!(summary(&ports), "3/5 ports up ( 1x1G, 2x10G )");
-        assert_eq!(summary(&[port(1, Some(Link::None), None, None)]), "0/1 ports up");
+        assert_eq!(
+            summary(&[port(1, Some(Link::None), None, None)]),
+            "0/1 ports up"
+        );
     }
 
     #[test]
@@ -320,17 +330,35 @@ mod tests {
         assert_eq!(state_color(None), None);
         assert_eq!(state_color(Some(Link::Unknown)), None);
         assert_eq!(state_color(Some(Link::None)), Some(ansi::RED));
-        assert_eq!(state_color(Some(Link::Speed10Mbps)), Some(ansi::BRIGHT_YELLOW));
+        assert_eq!(
+            state_color(Some(Link::Speed10Mbps)),
+            Some(ansi::BRIGHT_YELLOW)
+        );
         assert_eq!(state_color(Some(Link::Speed100Mbps)), Some(ansi::YELLOW));
         assert_eq!(state_color(Some(Link::Speed1Gbps)), Some(ansi::GREEN));
-        assert_eq!(state_color(Some(Link::Speed10Gbps)), Some(ansi::BRIGHT_GREEN));
+        assert_eq!(
+            state_color(Some(Link::Speed10Gbps)),
+            Some(ansi::BRIGHT_GREEN)
+        );
     }
 
     #[test]
     fn test_grid_mismatch_marker() {
         let ports = vec![
-            expected(1, Some(Link::Speed100Mbps), Some(Duplex::Full), Some(1000.0), None),
-            expected(2, Some(Link::Speed1Gbps), Some(Duplex::Full), Some(1000.0), None),
+            expected(
+                1,
+                Some(Link::Speed100Mbps),
+                Some(Duplex::Full),
+                Some(1000.0),
+                None,
+            ),
+            expected(
+                2,
+                Some(Link::Speed1Gbps),
+                Some(Duplex::Full),
+                Some(1000.0),
+                None,
+            ),
         ];
         let g = grid(&ports, true, false);
         assert!(g.contains("│!100M/f │"), "{}", g);
@@ -363,17 +391,41 @@ mod tests {
             vlan_error: None,
         };
 
-        let colored = render_with(&[sw.clone()], true, TopoFormat::List);
+        let colored = render_with(
+            std::slice::from_ref(&sw),
+            &BTreeMap::new(),
+            true,
+            TopoFormat::List,
+            TopoFormat::List,
+        );
         // The cells carry the color of their state ( centered text
         // between the escape sequences ).
-        assert!(colored.contains(&format!("{}  1G/f  {}", ansi::GREEN, ansi::RESET)), "{}", colored);
-        assert!(colored.contains(&format!("{} 100M/f {}", ansi::YELLOW, ansi::RESET)), "{}", colored);
-        assert!(colored.contains(&format!("{}  down  {}", ansi::RED, ansi::RESET)), "{}", colored);
+        assert!(
+            colored.contains(&format!("{}  1G/f  {}", ansi::GREEN, ansi::RESET)),
+            "{}",
+            colored
+        );
+        assert!(
+            colored.contains(&format!("{} 100M/f {}", ansi::YELLOW, ansi::RESET)),
+            "{}",
+            colored
+        );
+        assert!(
+            colored.contains(&format!("{}  down  {}", ansi::RED, ansi::RESET)),
+            "{}",
+            colored
+        );
         // The color legend is only part of the colored output.
         assert!(colored.contains("colors: "), "{}", colored);
 
         // The uncolored output carries no ANSI escapes.
-        let plain = render_with(&[sw], false, TopoFormat::List);
+        let plain = render_with(
+            &[sw],
+            &BTreeMap::new(),
+            false,
+            TopoFormat::List,
+            TopoFormat::List,
+        );
         assert!(!plain.contains('\u{1b}'), "{}", plain);
         assert!(!plain.contains("colors: "), "{}", plain);
     }
@@ -383,7 +435,14 @@ mod tests {
         // 16 named ports: the legend wraps ( column-major ) and no line
         // exceeds the target width.
         let ports: Vec<PortMap> = (1..=16)
-            .map(|p| port(p, Some(Link::Speed1Gbps), Some(Duplex::Full), Some(&format!("port {p}"))))
+            .map(|p| {
+                port(
+                    p,
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                    Some(&format!("port {p}")),
+                )
+            })
             .collect();
         let lines = legend(&ports);
         assert!(lines.len() > 1 && lines.len() < 16, "{lines:?}");
@@ -399,5 +458,28 @@ mod tests {
             let entry = format!("{p:>2}  port {p}");
             assert!(joined.contains(&entry), "missing {entry}:\n{joined}");
         }
+    }
+
+    #[test]
+    fn test_legend_lists_unused_ports_without_name() {
+        // The unused port 2 carries no name: it is listed with an empty
+        // name and the " ( unused )" note, so its number is not missing
+        // from the legend.
+        let mut ports = vec![
+            port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), Some("a")),
+            port(2, Some(Link::None), None, None),
+            port(3, Some(Link::Speed1Gbps), Some(Duplex::Full), Some("c")),
+        ];
+        ports[1].unused = true;
+        let joined = legend(&ports).join("\n");
+        assert!(joined.contains("1  a"), "{joined}");
+        assert!(joined.contains("2   ( unused )"), "{joined}");
+        assert!(joined.contains("3  c"), "{joined}");
+
+        // A named unused port keeps the " ( unused )" note.
+        let mut named = vec![port(4, Some(Link::None), None, Some("spare"))];
+        named[0].unused = true;
+        let joined = legend(&named).join("\n");
+        assert!(joined.contains("4  spare ( unused )"), "{joined}");
     }
 }

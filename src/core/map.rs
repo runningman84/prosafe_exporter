@@ -7,7 +7,7 @@
 
 use crate::config::{Target, Uplink};
 use crate::core::stats::{Duplex, Link, VlanStats};
-use crate::core::switch::ProSafeSwitch;
+use crate::core::switch::{ProSafeSwitch, ProbeContext};
 use log::warn;
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,8 @@ pub struct PortMap {
     /// config file ).
     pub expected_tagged_vlans: Vec<u16>,
     /// The uplink annotation of the port from the config file ( if any ),
-    /// used for the topology section of the map.
+    /// used for the link topology and the VLAN topology sections of the
+    /// map.
     pub uplink: Option<Uplink>,
     /// True when the port is marked allow_down in the config file ( a
     /// down link is not unexpected, e.g. a device that is powered off
@@ -67,8 +68,7 @@ impl PortMap {
             Some(Link::None) => {
                 switch_up
                     && !self.allow_down
-                    && (self.expected_speed_mbps.is_some()
-                        || self.expected_duplex.is_some())
+                    && (self.expected_speed_mbps.is_some() || self.expected_duplex.is_some())
             }
             Some(_) => {
                 let speed_mismatch = match (self.expected_speed_mbps, link_mbps(self.link)) {
@@ -124,7 +124,7 @@ pub struct SwitchMap {
     pub ports: Vec<PortMap>,
     /// The VLAN configuration of the switch ( the engine mode, the PVID
     /// of every port and the VLAN memberships ); None when the switch is
-    /// down, the VLAN probe is disabled ( --map.vlan ) or it failed.
+    /// down, the VLAN probe is disabled ( --probe.vlan ) or it failed.
     pub vlan: Option<VlanStats>,
     /// The reason the VLAN probe failed ( when `vlan` is None although
     /// the switch is up and the VLAN probe was enabled ).
@@ -137,16 +137,18 @@ pub struct SwitchMap {
 
 /// Probe the link state ( and, when `probe_vlan`, the VLAN configuration
 /// ) of every target and return the per-switch results ( in the order of
-/// the targets ).
+/// the targets ). `ctx` is the shared probe state of the process ( the
+/// talk back port, the interface caches, the configured default
+/// interface; see ProbeContext ).
 pub fn probe_targets(
     targets: &[Target],
-    nsdp_listen_port: u16,
+    ctx: &ProbeContext,
     probe_timeout: Duration,
     probe_vlan: bool,
 ) -> Vec<SwitchMap> {
     targets
         .iter()
-        .map(|t| probe_target(t, nsdp_listen_port, probe_timeout, probe_vlan))
+        .map(|t| probe_target(t, ctx, probe_timeout, probe_vlan))
         .collect()
 }
 
@@ -154,7 +156,7 @@ pub fn probe_targets(
 /// ) of a single target.
 fn probe_target(
     target: &Target,
-    nsdp_listen_port: u16,
+    ctx: &ProbeContext,
     probe_timeout: Duration,
     probe_vlan: bool,
 ) -> SwitchMap {
@@ -171,25 +173,25 @@ fn probe_target(
     let deadline = started + probe_timeout * max_map_attempts(auto_detect, probe_vlan);
 
     let sw = if auto_detect {
-        let finder = ProSafeSwitch::new(host, "*", nsdp_listen_port, probe_timeout);
-        match finder.find_iface(probe_timeout, Some(deadline)) {
-            Ok(iface) => ProSafeSwitch::new(host, &iface, nsdp_listen_port, probe_timeout),
+        let finder = ProSafeSwitch::new(host, "*", probe_timeout);
+        match finder.find_iface(ctx, probe_timeout, Some(deadline)) {
+            Ok(iface) => ProSafeSwitch::new(host, &iface, probe_timeout),
             Err(x) => {
                 warn!("map: {}: {}", target.address, x);
                 return down_switch(target, x.to_string());
             }
         }
     } else {
-        ProSafeSwitch::new(host, if_name.unwrap(), nsdp_listen_port, probe_timeout)
+        ProSafeSwitch::new(host, if_name.unwrap(), probe_timeout)
     };
 
-    match sw.speed_stat() {
+    match sw.speed_stat(ctx) {
         Ok(stats) => {
             // The VLAN configuration ( engine mode, PVIDs, membership ):
             // a failed probe degrades to missing VLAN data, the link
             // state map is still shown.
             let (vlan, vlan_error) = if probe_vlan {
-                match sw.vlan_stat() {
+                match sw.vlan_stat(ctx) {
                     Ok(v) => (Some(v), None),
                     Err(x) => {
                         warn!("map: {}: VLAN probe failed: {}", target.address, x);
@@ -224,8 +226,16 @@ fn probe_target(
                         .map(|p| p.expected_tagged_vlans.clone())
                         .unwrap_or_default(),
                     uplink: target.ports.get(&s.port_no).and_then(|p| p.uplink.clone()),
-                    allow_down: target.ports.get(&s.port_no).map(|p| p.allow_down).unwrap_or(false),
-                    unused: target.ports.get(&s.port_no).map(|p| p.unused).unwrap_or(false),
+                    allow_down: target
+                        .ports
+                        .get(&s.port_no)
+                        .map(|p| p.allow_down)
+                        .unwrap_or(false),
+                    unused: target
+                        .ports
+                        .get(&s.port_no)
+                        .map(|p| p.unused)
+                        .unwrap_or(false),
                 })
                 .collect();
             // Configured ports the switch did not report ( e.g. it has
@@ -325,16 +335,16 @@ fn max_map_attempts(auto_detect: bool, probe_vlan: bool) -> u32 {
 // Display
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// The second line of a port cell: the link state as "speed/duplex" (
-/// "down" for a down link, "???" when the state is unknown ).
-pub fn state_text(p: &PortMap) -> String {
-    let (base, duplex) = match p.link {
+/// The link state as "speed/duplex" ( "down" for a down link, "???" when
+/// the state is unknown ): the second line of a port cell.
+pub fn state_text(link: Option<Link>, duplex: Option<Duplex>) -> String {
+    let (base, duplex) = match link {
         None => return "???".to_string(),
         Some(Link::None) => return "down".to_string(),
-        Some(Link::Speed10Mbps) => ("10M", p.duplex),
-        Some(Link::Speed100Mbps) => ("100M", p.duplex),
-        Some(Link::Speed1Gbps) => ("1G", p.duplex),
-        Some(Link::Speed10Gbps) => ("10G", p.duplex),
+        Some(Link::Speed10Mbps) => ("10M", duplex),
+        Some(Link::Speed100Mbps) => ("100M", duplex),
+        Some(Link::Speed1Gbps) => ("1G", duplex),
+        Some(Link::Speed10Gbps) => ("10G", duplex),
         Some(Link::Unknown) => return "???".to_string(),
     };
     match duplex {
@@ -493,9 +503,18 @@ mod tests {
         VlanStats {
             engine: Some(4),
             pvids: vec![
-                VlanPvid { port_no: 1, pvid: 1 },
-                VlanPvid { port_no: 2, pvid: 1 },
-                VlanPvid { port_no: 3, pvid: 100 },
+                VlanPvid {
+                    port_no: 1,
+                    pvid: 1,
+                },
+                VlanPvid {
+                    port_no: 2,
+                    pvid: 1,
+                },
+                VlanPvid {
+                    port_no: 3,
+                    pvid: 100,
+                },
             ],
             memberships: vec![
                 VlanMembership {
@@ -515,26 +534,20 @@ mod tests {
     #[test]
     fn test_state_text() {
         assert_eq!(
-            state_text(&port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), None)),
+            state_text(Some(Link::Speed1Gbps), Some(Duplex::Full)),
             "1G/f"
         );
         assert_eq!(
-            state_text(&port(1, Some(Link::Speed100Mbps), Some(Duplex::Half), None)),
+            state_text(Some(Link::Speed100Mbps), Some(Duplex::Half)),
             "100M/h"
         );
         assert_eq!(
-            state_text(&port(1, Some(Link::Speed10Gbps), Some(Duplex::Full), None)),
+            state_text(Some(Link::Speed10Gbps), Some(Duplex::Full)),
             "10G/f"
         );
-        assert_eq!(
-            state_text(&port(1, Some(Link::None), None, None)),
-            "down"
-        );
-        assert_eq!(state_text(&port(1, None, None, None)), "???");
-        assert_eq!(
-            state_text(&port(1, Some(Link::Unknown), None, None)),
-            "???"
-        );
+        assert_eq!(state_text(Some(Link::None), None), "down");
+        assert_eq!(state_text(None, None), "???");
+        assert_eq!(state_text(Some(Link::Unknown), None), "???");
     }
 
     #[test]
@@ -543,14 +556,50 @@ mod tests {
         assert!(!port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), None).is_mismatch(true));
 
         // Speed mismatch ( 100M observed, 1G expected ).
-        assert!(expected(1, Some(Link::Speed100Mbps), Some(Duplex::Full), Some(1000.0), None).is_mismatch(true));
+        assert!(
+            expected(
+                1,
+                Some(Link::Speed100Mbps),
+                Some(Duplex::Full),
+                Some(1000.0),
+                None
+            )
+            .is_mismatch(true)
+        );
         // Speed match.
-        assert!(!expected(1, Some(Link::Speed1Gbps), Some(Duplex::Full), Some(1000.0), None).is_mismatch(true));
+        assert!(
+            !expected(
+                1,
+                Some(Link::Speed1Gbps),
+                Some(Duplex::Full),
+                Some(1000.0),
+                None
+            )
+            .is_mismatch(true)
+        );
 
         // Duplex mismatch ( full observed, half expected ), speed matches.
-        assert!(expected(1, Some(Link::Speed1Gbps), Some(Duplex::Full), Some(1000.0), Some(Duplex::Half)).is_mismatch(true));
+        assert!(
+            expected(
+                1,
+                Some(Link::Speed1Gbps),
+                Some(Duplex::Full),
+                Some(1000.0),
+                Some(Duplex::Half)
+            )
+            .is_mismatch(true)
+        );
         // Duplex match.
-        assert!(!expected(1, Some(Link::Speed1Gbps), Some(Duplex::Full), Some(1000.0), Some(Duplex::Full)).is_mismatch(true));
+        assert!(
+            !expected(
+                1,
+                Some(Link::Speed1Gbps),
+                Some(Duplex::Full),
+                Some(1000.0),
+                Some(Duplex::Full)
+            )
+            .is_mismatch(true)
+        );
 
         // A known down port with an expectation is a mismatch, but only
         // while the switch is reachable; a down switch has no data to
@@ -568,9 +617,21 @@ mod tests {
         let down_ok = allowed_down(1, Some(Link::None), None, Some(1000.0), None);
         assert!(!down_ok.is_mismatch(true));
         assert!(!down_ok.is_mismatch(false));
-        let up_slow = allowed_down(1, Some(Link::Speed100Mbps), Some(Duplex::Full), Some(1000.0), None);
+        let up_slow = allowed_down(
+            1,
+            Some(Link::Speed100Mbps),
+            Some(Duplex::Full),
+            Some(1000.0),
+            None,
+        );
         assert!(up_slow.is_mismatch(true));
-        let up_ok = allowed_down(1, Some(Link::Speed1Gbps), Some(Duplex::Full), Some(1000.0), None);
+        let up_ok = allowed_down(
+            1,
+            Some(Link::Speed1Gbps),
+            Some(Duplex::Full),
+            Some(1000.0),
+            None,
+        );
         assert!(!up_ok.is_mismatch(true));
 
         // unused: a free port is expected to be down. A down link is not

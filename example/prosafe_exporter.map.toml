@@ -3,9 +3,12 @@
 #
 #   prosafe_exporter --config example/prosafe_exporter.map.toml --map
 #
-# Switch 1 ( 16 ports )       192.168.88.11
-# Switch 2 ( 8 ports, PoE )   192.168.88.12
-# Switch 3 ( 8 ports )        192.168.88.13
+# The file mirrors a real three-switch test setup, but the names and
+# addresses are fictitious.
+#
+# switch-1 ( 16 ports )       192.168.77.11
+# switch-2 ( 8 ports, PoE )   192.168.77.12
+# switch-3 ( 8 ports )        192.168.77.13
 #
 # Without an explicit interface ( "host" instead of "host:if_name" ) the
 # network interface that reaches the switch is auto-detected.
@@ -15,56 +18,59 @@
 # a port that is down although an expectation is set ) is marked with "!"
 # and counted as "unexpected" in the switch title.
 #
-# Ports with an uplink are shown in the topology section of the --map
-# output: "<switch>:<port>" links the port to a port of another switch
-# of this file ( referenced by the switch name ), "external:<device>"
-# links it to a device outside the switch set ( e.g. a router or a WLAN
-# access point, marked with a "*" in the topology ). The link state of
-# every end is shown with the same colors as the port cells.
+# Ports with an uplink are shown in the link topology section of the
+# --map output: "<switch>:<port>" links the port to a port of another
+# switch of this file ( referenced by the switch name ),
+# "external:<device>" links it to a device outside the switch set ( e.g.
+# a router or a WLAN access point, marked with a "*" in the link
+# topology ). The link state of every end is shown with the same colors
+# as the port cells. The uplinks are also the uplinks that carry the
+# VLANs of the VLAN topology section ( an uplink carries a VLAN when
+# both of its ends are member ports of the VLAN ).
 
 [switches.switch-1]
-target = "192.168.88.11"
+target = "192.168.77.11"
 
 [switches.switch-1.ports.1]
-name = "PC Philipp"
+name = "PC John Doe"
 expected_speed_mbps = 1000
 expected_duplex = "full"
 allow_down = true
 
 [switches.switch-1.ports.2]
-name = "Notebook Philipp"
+name = "Notebook John Doe"
 expected_speed_mbps = 1000
 expected_duplex = "full"
 allow_down = true
 
 [switches.switch-1.ports.3]
-name = "PC Franci"
+name = "PC Jane Doe"
 expected_speed_mbps = 1000
 expected_duplex = "full"
 allow_down = true
 
 [switches.switch-1.ports.4]
-name = "Kabel Tisch weiß"
+name = "spare"
 allow_down = true
 
 [switches.switch-1.ports.5]
-name = "WX030"
+name = "wifi extender"
 
 [switches.switch-1.ports.6]
-name = "Asrock N100"
+name = "mini-pc"
 expected_speed_mbps = 1000
 expected_duplex = "full"
 
 [switches.switch-1.ports.7]
-name = "Ugreen NAS"
+name = "nas"
 expected_speed_mbps = 1000
 expected_duplex = "full"
 
 [switches.switch-1.ports.8]
-name = "frei"
+name = "spare"
 
 [switches.switch-1.ports.9]
-name = "Kabel Flex"
+name = "spare"
 allow_down = true
 
 [switches.switch-1.ports.10]
@@ -74,17 +80,17 @@ expected_duplex = "full"
 allow_down = true
 
 [switches.switch-1.ports.11]
-name = "Cubi1"
+name = "server-1"
 expected_speed_mbps = 1000
 expected_duplex = "full"
 
 [switches.switch-1.ports.12]
-name = "Cubi2"
+name = "server-2"
 expected_speed_mbps = 1000
 expected_duplex = "full"
 
 [switches.switch-1.ports.13]
-name = "Cubi3"
+name = "server-3"
 expected_speed_mbps = 1000
 expected_duplex = "full"
 
@@ -109,7 +115,7 @@ expected_duplex = "full"
 # Switch 2 is an 8-port PoE switch ( "POE" in the port list names the
 # switch, not a port ).
 [switches.switch-2]
-target = "192.168.88.12"
+target = "192.168.77.12"
 
 [switches.switch-2.ports.1]
 name = "WLAN AP 1"
@@ -124,7 +130,7 @@ expected_speed_mbps = 1000
 expected_duplex = "full"
 
 [switches.switch-2.ports.3]
-name = "frei"
+name = "spare"
 
 [switches.switch-2.ports.4]
 name = "IP Camera"
@@ -132,15 +138,15 @@ expected_speed_mbps = 100
 expected_duplex = "full"
 
 [switches.switch-2.ports.5]
-name = "frei"
+name = "spare"
 
 [switches.switch-2.ports.6]
-name = "Hue Hub"
+name = "lighting hub"
 expected_speed_mbps = 100
 expected_duplex = "full"
 
 [switches.switch-2.ports.7]
-name = "frei"
+name = "spare"
 
 [switches.switch-2.ports.8]
 name = "Uplink Switch 1"
@@ -149,7 +155,7 @@ expected_speed_mbps = 1000
 expected_duplex = "full"
 
 [switches.switch-3]
-target = "192.168.88.13"
+target = "192.168.77.13"
 
 [switches.switch-3.ports.1]
 name = "Media"
@@ -159,18 +165,18 @@ name = "TV"
 allow_down = true
 
 [switches.switch-3.ports.3]
-name = "AV481"
+name = "AV receiver"
 allow_down = true
 
 [switches.switch-3.ports.4]
-name = "Console?"
+name = "game console"
 allow_down = true
 
 [switches.switch-3.ports.5]
-name = "frei"
+name = "spare"
 
 [switches.switch-3.ports.6]
-name = "frei"
+name = "spare"
 
 [switches.switch-3.ports.7]
 name = "IP Phone"
@@ -182,3 +188,18 @@ name = "Uplink Switch 1"
 uplink = "switch-1:14"
 expected_speed_mbps = 1000
 expected_duplex = "full"
+
+# The human readable names of the VLANs: shown in the VLAN topology
+# section of the --map output ( "vlan 20 (servers)" ) and in the graph
+# formats ( "VLAN 20 (servers)" ), and exposed as the vlan_name label of
+# prosafe_vlan_segments.
+[vlans]
+1 = "default"
+10 = "reserved"
+20 = "servers"
+30 = "clients"
+40 = "guests"
+50 = "iot"
+60 = "VoIP"
+70 = "cameras"
+80 = "printers"

@@ -75,7 +75,7 @@ spec:
       #        switch-network: "true"
       containers:
         - name: prosafe-exporter
-          image: ghcr.io/dalance/prosafe_exporter:latest
+          image: ghcr.io/runningman84/prosafe_exporter:latest
           args:
             # Probe one static switch on every scrape. Omit this flag and
             # use /probe?target=host:iface per request instead.
@@ -84,12 +84,16 @@ spec:
             # config file ( e.g. mounted from a ConfigMap ).
             # - --config=/etc/prosafe_exporter/prosafe_exporter.toml
             # Probe the VLAN configuration ( engine mode, PVIDs, untagged /
-            # tagged port membership ) as well; off by default. Sends two
-            # extra NSDP requests per target ( engine mode and PVIDs, then
-            # the matching membership tag ) and caches the result for
-            # --probe.vlan-ttl seconds ( 900 by default ), so the extra
-            # traffic is one probe per cache expiration, not per scrape.
-            # - --probe.vlan
+            # tagged port membership ) as well; on by default ( the single
+            # switch for the VLAN feature: the /metrics VLAN metrics and
+            # the VLAN table / topology of the web page at / and of the
+            # --map output; --probe.vlan=false sends no VLAN query at all ).
+            # Sends two extra NSDP requests per target ( engine mode and
+            # PVIDs, then the matching membership tag ) and caches the
+            # result for --probe.vlan-ttl seconds ( 900 by default ), so
+            # the extra traffic is one probe per cache expiration, not per
+            # scrape.
+            # - --probe.vlan=false
             # Change the NSDP "talk back" port ( keep the Service's nsdp
             # targetPort in sync if you do ).
             # - --nsdp.listen-port=63321

@@ -1,0 +1,106 @@
+:root {
+  --bg: #f6f8fa; --card: #ffffff; --text: #1f2328; --muted: #656d76;
+  --border: #d8dee4; --accent: #0969da; --code-bg: #f0f3f6; --warn: #bc4c00;
+  --st-10g: #0a6b2f; --bg-st-10g: #d9f2e3;
+  --st-1g: #1a7f37;  --bg-st-1g: #e4f5ea;
+  --st-100m: #9a6700; --bg-st-100m: #fdf3cf;
+  --st-10m: #7d4e00;  --bg-st-10m: #faeecb;
+  --st-down: #cf222e; --bg-st-down: #ffe9e7;
+  --st-unknown: #6e7781; --bg-st-unknown: #eef1f4;
+}
+/* The forced theme ( ?theme=dark or ?theme=light; set on the <html>
+   element by the inline script of the page head before first paint ). */
+:root[data-theme="dark"] {
+  --bg: #0d1117; --card: #151b23; --text: #e6edf3; --muted: #8b949e;
+  --border: #2d333b; --accent: #58a6ff; --code-bg: #1c2128; --warn: #e3b341;
+  --st-10g: #56d364; --bg-st-10g: #0f2e1c;
+  --st-1g: #3fb950;  --bg-st-1g: #0f2417;
+  --st-100m: #e3b341; --bg-st-100m: #2d230e;
+  --st-10m: #d29922;  --bg-st-10m: #2b2110;
+  --st-down: #f85149; --bg-st-down: #2d1215;
+  --st-unknown: #8b949e; --bg-st-unknown: #1c2128;
+}
+/* The system theme ( the OS color scheme ), applied while the theme is
+   not forced to light. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0d1117; --card: #151b23; --text: #e6edf3; --muted: #8b949e;
+    --border: #2d333b; --accent: #58a6ff; --code-bg: #1c2128; --warn: #e3b341;
+    --st-10g: #56d364; --bg-st-10g: #0f2e1c;
+    --st-1g: #3fb950;  --bg-st-1g: #0f2417;
+    --st-100m: #e3b341; --bg-st-100m: #2d230e;
+    --st-10m: #d29922;  --bg-st-10m: #2b2110;
+    --st-down: #f85149; --bg-st-down: #2d1215;
+    --st-unknown: #8b949e; --bg-st-unknown: #1c2128;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+.container { max-width: 1080px; margin: 0 auto; padding: 1.25rem 1rem 2.5rem; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+h1 { font-size: 1.35rem; margin: 0 0 .25rem; }
+h2 { font-size: 1.05rem; margin: 0; }
+.muted { color: var(--muted); }
+.page-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem 1rem; margin-bottom: .5rem; }
+.page-head nav { margin-left: auto; display: flex; gap: 1rem; }
+.page-head nav a { font-size: .9rem; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.25rem; margin: 1rem 0; }
+.badge { display: inline-block; padding: .05rem .6rem; border-radius: 999px; font-size: .75rem; font-weight: 600; letter-spacing: .03em; }
+.badge.up { color: var(--st-1g); background: var(--bg-st-1g); }
+.badge.down { color: var(--st-down); background: var(--bg-st-down); }
+.switch-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem 1rem; margin-bottom: .5rem; }
+.switch-name { font-size: 1.1rem; font-weight: 600; color: var(--text); }
+.switch-name:hover { color: var(--accent); text-decoration: none; }
+.switch-addr { font-size: .8rem; color: var(--muted); background: var(--code-bg); padding: .1rem .45rem; border-radius: 6px; }
+.switch-error { margin: .25rem 0 .5rem; padding: .4rem .7rem; border-radius: 8px; color: var(--st-down); background: var(--bg-st-down); font-size: .9rem; }
+.chips { display: flex; flex-wrap: wrap; gap: .4rem; margin: .25rem 0 .75rem; }
+.chip { font-size: .78rem; padding: .12rem .6rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); background: var(--card); }
+.chip.warn { color: var(--warn); border-color: var(--warn); font-weight: 600; }
+.port-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: .4rem; }
+.port { position: relative; text-align: center; border: 1px solid var(--border); border-radius: 8px; padding: .3rem .2rem .4rem; background: var(--bg-st-unknown); }
+.port-no { display: block; font-size: .68rem; color: var(--muted); }
+.port-state { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .85rem; font-weight: 600; }
+.port.st-1g { background: var(--bg-st-1g); } .port.st-1g .port-state { color: var(--st-1g); }
+.port.st-10g { background: var(--bg-st-10g); } .port.st-10g .port-state { color: var(--st-10g); }
+.port.st-100m { background: var(--bg-st-100m); } .port.st-100m .port-state { color: var(--st-100m); }
+.port.st-10m { background: var(--bg-st-10m); } .port.st-10m .port-state { color: var(--st-10m); }
+.port.st-down { background: var(--bg-st-down); } .port.st-down .port-state { color: var(--st-down); }
+.port.mismatch { outline: 2px solid var(--warn); outline-offset: -1px; }
+.port.mismatch::after { content: "!"; position: absolute; top: -8px; right: -8px; width: 17px; height: 17px; border-radius: 50%; background: var(--warn); color: #fff; font-size: .7rem; font-weight: 700; line-height: 17px; }
+.state { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; }
+.state.st-1g { color: var(--st-1g); } .state.st-10g { color: var(--st-10g); }
+.state.st-100m { color: var(--st-100m); } .state.st-10m { color: var(--st-10m); }
+.state.st-down { color: var(--st-down); } .state.st-unknown { color: var(--st-unknown); }
+table.port-names { width: 100%; border-collapse: collapse; margin-top: .9rem; font-size: .88rem; }
+table.port-names th, table.port-names td { border: 1px solid var(--border); padding: .3rem .55rem; text-align: left; }
+table.port-names th { background: var(--code-bg); font-weight: 600; }
+td.vlan-mismatch { color: var(--warn); font-weight: 600; }
+table.port-names tr.vlan-mismatch td { color: var(--warn); font-weight: 600; }
+.diagram { display: flex; justify-content: center; align-items: center; overflow-x: auto; padding: .75rem 0; min-height: 48px; }
+.diagram:empty::before { content: "rendering diagram \2026"; color: var(--muted); font-size: .85rem; }
+.diagram svg { max-width: 100%; height: auto; }
+.diagram-note { color: var(--muted); font-size: .85rem; display: block; margin-bottom: .5rem; }
+.diagram-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-top: .25rem; font-size: .85rem; }
+pre.code { background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: .7rem .9rem; overflow-x: auto; font-size: .78rem; line-height: 1.45; margin: .5rem 0; }
+details summary { cursor: pointer; color: var(--muted); font-size: .85rem; }
+div.md { font-size: .95rem; }
+div.md p { margin: .4rem 0; }
+div.md ul { margin: .4rem 0; padding-left: 1.3rem; }
+div.md code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .85em; background: var(--code-bg); border: 1px solid var(--border); border-radius: 5px; padding: .05em .35em; }
+div.md-fallback { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .82rem; white-space: pre-wrap; background: var(--code-bg); border-radius: 8px; padding: .6rem .8rem; }
+footer.legend { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+.legend-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem 1rem; margin-bottom: .75rem; }
+.legend-heading a { color: var(--muted); font-size: .82rem; }
+.legend-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: .65rem; }
+.legend-item { border: 1px solid var(--border); border-radius: 8px; padding: .75rem .9rem; background: var(--card); }
+.legend-item h3 { font-size: .88rem; margin: 0 0 .35rem; }
+.legend-item p, .legend-item ul { color: var(--muted); font-size: .82rem; margin: .25rem 0 0; }
+.legend-item ul { padding-left: 1.2rem; }
+.legend-item li + li { margin-top: .25rem; }
+.legend-item code { color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .9em; background: var(--code-bg); border: 1px solid var(--border); border-radius: 4px; padding: .03em .3em; }
+#vlan-topology h3 { font-size: .95rem; margin: 1rem 0 .25rem; }
+#vlan-topology table { margin-top: .25rem; }
+#vlan-summary { margin-top: .5rem; }
+.vlan-segments { margin: .35rem 0 .75rem; font-size: .85rem; color: var(--warn); }
+.vlan-separator { border-top: 1px solid var(--border); margin: .75rem 0; }

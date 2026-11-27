@@ -6,8 +6,8 @@ use crate::core::protocol::{
     QueryResponse, ResponseParser, TAG_PORT_STATISTICS, TAG_PORT_STATUS, TAG_VLAN_802_1Q_CONF,
     TAG_VLAN_PORT_CONF, TAG_VLAN_PVID, TAG_VLAN_TYPE,
 };
-use anyhow::{anyhow, Error};
-use combine::{any, Parser};
+use anyhow::{Error, anyhow};
+use combine::{Parser, any};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // PortStats
@@ -39,6 +39,16 @@ impl PortStats {
             let ((port_no, metrics), _rest) = ResponseParser::port_stats()
                 .parse(d.as_slice())
                 .map_err(|x| anyhow!("failed to parse: {:?}", x))?;
+            // The parser is lenient about the number of counters the entry
+            // carries ( the firmware may truncate the response ), so a
+            // short entry is rejected instead of indexed out of bounds.
+            if metrics.len() < 6 {
+                return Err(anyhow!(
+                    "failed to parse: port statistics entry for port {} too short ( {} counter(s), need 6 )",
+                    port_no,
+                    metrics.len()
+                ));
+            }
 
             let stat = PortStat {
                 port_no,
@@ -98,6 +108,15 @@ impl SpeedStats {
             let ((port_no, metrics), _rest) = ResponseParser::speed_stats()
                 .parse(d.as_slice())
                 .map_err(|x| anyhow!("failed to parse: {:?}", x))?;
+            // The parser is lenient about the number of bytes the entry
+            // carries ( the firmware may truncate the response ), so a
+            // short entry is rejected instead of indexed out of bounds.
+            if metrics.is_empty() {
+                return Err(anyhow!(
+                    "failed to parse: port status entry for port {} too short ( missing the link status byte )",
+                    port_no
+                ));
+            }
 
             // The status byte encodes speed and duplex: 0 down, 1 10M
             // half, 2 10M full, 3 100M half, 4 100M full, 5 1G full,
@@ -260,24 +279,8 @@ pub fn engine_text(mode: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::testutil::nsdp_response;
     use hex_literal::*;
-
-    /// Build a minimal NSDP response carrying the given ( tag, value )
-    /// pairs and sequence number.
-    fn nsdp_response(seq: u16, tlvs: &[(u16, &[u8])]) -> Vec<u8> {
-        let mut buf = vec![0u8; 32];
-        buf[0] = 0x01;
-        buf[1] = 0x02;
-        buf[22..24].copy_from_slice(&seq.to_be_bytes());
-        buf[24..28].copy_from_slice(b"NSDP");
-        for (tag, body) in tlvs {
-            buf.extend_from_slice(&tag.to_be_bytes());
-            buf.extend_from_slice(&(body.len() as u16).to_be_bytes());
-            buf.extend_from_slice(body);
-        }
-        buf.extend_from_slice(&[0xff, 0xff, 0x00, 0x00]);
-        buf
-    }
 
     #[test]
     fn test_port_stat_decode() {
@@ -394,6 +397,57 @@ mod tests {
             ],
         };
         assert_eq!(stat, expected);
+    }
+
+    #[test]
+    fn test_port_stat_decode_short_body_is_an_error() {
+        // A 0x1000 entry with too few counters used to panic the decoder
+        // ( index out of bounds ): the lenient parser accepts a short
+        // entry ( the firmware truncation ), so the decoder has to reject
+        // it. A one-byte body and a five-counter body are both errors; a
+        // complete entry still decodes.
+        let short = nsdp_response(0x1234, &[(0x1000, &[1u8])]);
+        assert!(PortStats::decode(&short).is_err());
+
+        let mut five_counters = vec![1u8];
+        for _ in 0..5 {
+            five_counters.extend_from_slice(&1u64.to_be_bytes());
+        }
+        assert!(PortStats::decode(&nsdp_response(0x1234, &[(0x1000, &five_counters)])).is_err());
+
+        let mut full = vec![1u8];
+        for value in [1u64, 2, 3, 4, 5, 6] {
+            full.extend_from_slice(&value.to_be_bytes());
+        }
+        let stat = PortStats::decode(&nsdp_response(0x1234, &[(0x1000, &full)])).unwrap();
+        assert_eq!(
+            stat.stats,
+            vec![PortStat {
+                port_no: 1,
+                recv_bytes: 1,
+                send_bytes: 2,
+                error_pkts: 6,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_speed_stat_decode_short_body_is_an_error() {
+        // A 0x0c00 entry without the status byte used to panic the
+        // decoder ( index out of bounds ); it must be an error. The
+        // third ( undocumented ) byte may be missing or present.
+        let short = nsdp_response(0x1234, &[(0x0c00, &[1u8])]);
+        assert!(SpeedStats::decode(&short).is_err());
+
+        let stat = SpeedStats::decode(&nsdp_response(0x1234, &[(0x0c00, &[1, 5])])).unwrap();
+        assert_eq!(
+            stat.stats,
+            vec![SpeedStat {
+                port_no: 1,
+                link: Link::Speed1Gbps,
+                duplex: Some(Duplex::Full),
+            }]
+        );
     }
 
     #[test]

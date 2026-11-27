@@ -1,4 +1,4 @@
-//! The topology of the switch set: the interconnect links derived from
+//! The link topology of the switch set: the interconnect links derived from
 //! the `uplink` annotations of the config file ( between the switches or
 //! to a device outside the set, e.g. a router or a WLAN access point ),
 //! with the link state of every end, and the graph descriptions of the
@@ -6,11 +6,11 @@
 //! page render these links in different forms.
 
 use crate::config::Uplink;
-use crate::core::map::{state_text, SwitchMap};
-use crate::core::stats::Link;
+use crate::core::map::{SwitchMap, state_text};
+use crate::core::stats::Link as LinkState;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// One end of a topology link: a port of a named switch.
+/// One end of a link of the link topology: a port of a named switch.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Endpoint {
     /// The name of the switch ( the switch name from the config file ).
@@ -26,13 +26,13 @@ impl Endpoint {
     }
 }
 
-/// One interconnect link of the topology, from an `uplink` annotation of
+/// One interconnect link of the link topology, from an `uplink` annotation of
 /// the config file: `peer` is Some for an internal link ( between two
 /// switches of the config file, with the smaller endpoint on the left )
 /// and `device` is Some for an external link ( to a device outside the
 /// set of switches, e.g. a router or a WLAN access point ).
 #[derive(Debug)]
-pub struct TopologyLink {
+pub struct Link {
     /// The first endpoint ( on the left of the output ).
     pub a: Endpoint,
     /// The peer endpoint ( internal links only ).
@@ -46,8 +46,8 @@ pub struct TopologyLink {
 /// annotations are validated to agree ); the endpoints of an internal
 /// link are sorted so that the output order is stable. The links are
 /// sorted by their first endpoint.
-pub fn collect_links(maps: &[SwitchMap]) -> Vec<TopologyLink> {
-    let mut links: Vec<TopologyLink> = Vec::new();
+pub fn collect_links(maps: &[SwitchMap]) -> Vec<Link> {
+    let mut links: Vec<Link> = Vec::new();
     // The internal links seen so far ( as the sorted endpoint pair ).
     let mut seen: BTreeSet<(Endpoint, Endpoint)> = BTreeSet::new();
 
@@ -64,7 +64,7 @@ pub fn collect_links(maps: &[SwitchMap]) -> Vec<TopologyLink> {
                 port: p.port,
             };
             match uplink {
-                Uplink::External { device } => links.push(TopologyLink {
+                Uplink::External { device } => links.push(Link {
                     a,
                     peer: None,
                     device: Some(device.clone()),
@@ -74,13 +74,9 @@ pub fn collect_links(maps: &[SwitchMap]) -> Vec<TopologyLink> {
                         switch: switch.clone(),
                         port: *port,
                     };
-                    let (first, second) = if a <= b {
-                        (a, b)
-                    } else {
-                        (b, a)
-                    };
+                    let (first, second) = if a <= b { (a, b) } else { (b, a) };
                     if seen.insert((first.clone(), second.clone())) {
-                        links.push(TopologyLink {
+                        links.push(Link {
                             a: first,
                             peer: Some(second),
                             device: None,
@@ -95,18 +91,21 @@ pub fn collect_links(maps: &[SwitchMap]) -> Vec<TopologyLink> {
     links
 }
 
-/// The link state of one end of a topology link: the state text ( the
+/// The link state of one end of a link of the link topology: the state text ( the
 /// same format as the port cells, prefixed with "!" when the state
 /// differs from the expectation of the config file, or "???" when the
 /// switch or the port is unknown ) and the link ( for the color ).
-pub fn endpoint_state(maps: &[SwitchMap], ep: &Endpoint) -> (String, Option<Link>) {
-    let Some(sw) = maps.iter().find(|m| m.name.as_deref() == Some(ep.switch.as_str())) else {
+pub fn endpoint_state(maps: &[SwitchMap], ep: &Endpoint) -> (String, Option<LinkState>) {
+    let Some(sw) = maps
+        .iter()
+        .find(|m| m.name.as_deref() == Some(ep.switch.as_str()))
+    else {
         return ("???".to_string(), None);
     };
     let Some(p) = sw.ports.iter().find(|p| p.port == ep.port) else {
         return ("???".to_string(), None);
     };
-    let mut text = state_text(p);
+    let mut text = state_text(p.link, p.duplex);
     if p.is_mismatch(sw.up) {
         text.insert(0, '!');
     }
@@ -117,7 +116,7 @@ pub fn endpoint_state(maps: &[SwitchMap], ep: &Endpoint) -> (String, Option<Link
 // Graph descriptions ( Mermaid, Graphviz DOT )
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// One node of the topology graph ( a switch or an external device ),
+/// One node of the link topology graph ( a switch or an external device ),
 /// in the order the graph formats emit them: the switches ( in the
 /// order of the maps ) first, then the external devices ( in the order
 /// of first appearance of their links ).
@@ -130,17 +129,17 @@ pub struct GraphNode {
     pub external: bool,
 }
 
-/// The nodes of the topology graph: every switch that is an end of at
+/// The nodes of the link topology graph: every switch that is an end of at
 /// least one link and every external device the links point to.
-pub fn graph_nodes(links: &[TopologyLink], maps: &[SwitchMap]) -> Vec<GraphNode> {
+pub fn graph_nodes(links: &[Link], maps: &[SwitchMap]) -> Vec<GraphNode> {
     let mut nodes: Vec<GraphNode> = Vec::new();
     for sw in maps {
         let Some(name) = sw.name.as_deref() else {
             continue;
         };
-        let linked = links.iter().any(|l| {
-            l.a.switch == name || l.peer.as_ref().is_some_and(|p| p.switch == name)
-        });
+        let linked = links
+            .iter()
+            .any(|l| l.a.switch == name || l.peer.as_ref().is_some_and(|p| p.switch == name));
         if linked {
             nodes.push(GraphNode {
                 label: name.to_string(),
@@ -160,13 +159,13 @@ pub fn graph_nodes(links: &[TopologyLink], maps: &[SwitchMap]) -> Vec<GraphNode>
     nodes
 }
 
-/// The edge label of a topology link for the graph formats ( the ASCII
+/// The edge label of a link of the link topology for the graph formats ( the ASCII
 /// map, mermaid, dot ): the state of the end(s) ( the same text as the
 /// port cells, including the "!" mismatch markers ) and the port
 /// number(s), e.g. "1G/f (15↔8)" for an internal link and "100M/f (2)"
 /// for an external link. The states of both ends of an internal link
 /// are joined with "↔" when they differ.
-pub fn link_label(l: &TopologyLink, maps: &[SwitchMap]) -> String {
+pub fn link_label(l: &Link, maps: &[SwitchMap]) -> String {
     let (a, _) = endpoint_state(maps, &l.a);
     match &l.peer {
         Some(peer) => {
@@ -182,10 +181,10 @@ pub fn link_label(l: &TopologyLink, maps: &[SwitchMap]) -> String {
     }
 }
 
-/// The label of the peer end of a topology link for the graph formats:
+/// The label of the peer end of a link of the link topology for the graph formats:
 /// the switch name for an internal link, the name of the external
 /// device ( with a leading `*` ) for an external link.
-pub fn link_peer_label(l: &TopologyLink) -> String {
+pub fn link_peer_label(l: &Link) -> String {
     match &l.peer {
         Some(peer) => peer.switch.clone(),
         None => format!("*{}", l.device.as_deref().unwrap()),
@@ -197,13 +196,13 @@ fn mermaid_escape(text: &str) -> String {
     text.replace('"', "&quot;")
 }
 
-/// The topology as a Mermaid flowchart: the switches and external
+/// The link topology as a Mermaid flowchart: the switches and external
 /// devices ( a leading `*` marks the external devices, which are styled
 /// with a dashed border ) and one edge per interconnect link with the
 /// label of the link ( see link_label ). The text can be pasted into a
 /// Markdown document; GitHub, GitLab and mermaid.live render it as a
 /// diagram.
-pub fn mermaid_graph(links: &[TopologyLink], maps: &[SwitchMap]) -> String {
+pub fn mermaid_graph(links: &[Link], maps: &[SwitchMap]) -> String {
     let nodes = graph_nodes(links, maps);
 
     // The node id of every node label ( "sw<i>" for the switches and
@@ -260,18 +259,20 @@ fn dot_escape(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// The topology as a Graphviz DOT graph: the switches ( filled boxes )
+/// The link topology as a Graphviz DOT graph: the switches ( filled boxes )
 /// and the external devices ( dashed ellipses, a leading `*` in the
 /// name ) and one edge per interconnect link with the label of the
 /// link ( see link_label ). Render with
-/// `dot -Tsvg prosafe-topology.dot -o prosafe-topology.svg`.
-pub fn dot_graph(links: &[TopologyLink], maps: &[SwitchMap]) -> String {
+/// `dot -Tsvg prosafe-link-topology.dot -o prosafe-link-topology.svg`.
+pub fn dot_graph(links: &[Link], maps: &[SwitchMap]) -> String {
     let nodes = graph_nodes(links, maps);
 
     let mut out = String::new();
-    out.push_str("// prosafe topology ( generated by prosafe_exporter --map )\n");
-    out.push_str("// Render with: dot -Tsvg prosafe-topology.dot -o prosafe-topology.svg\n");
-    out.push_str("graph prosafe_topology {\n");
+    out.push_str("// prosafe link topology ( generated by prosafe_exporter --map )\n");
+    out.push_str(
+        "// Render with: dot -Tsvg prosafe-link-topology.dot -o prosafe-link-topology.svg\n",
+    );
+    out.push_str("graph prosafe_link_topology {\n");
     out.push_str("    rankdir=LR;\n");
     out.push_str(
         "    node [shape=box, style=\"rounded,filled\", fillcolor=\"#f7f7f7\", fontname=\"DejaVu Sans\"];\n",
@@ -308,9 +309,14 @@ mod tests {
     use super::*;
     use crate::config::Uplink;
     use crate::core::map::PortMap;
-    use crate::core::stats::{Duplex, Link};
+    use crate::core::stats::{Duplex, Link as LinkState};
 
-    fn port(port: u8, link: Option<Link>, duplex: Option<Duplex>, name: Option<&str>) -> PortMap {
+    fn port(
+        port: u8,
+        link: Option<LinkState>,
+        duplex: Option<Duplex>,
+        name: Option<&str>,
+    ) -> PortMap {
         PortMap {
             port,
             link,
@@ -327,8 +333,13 @@ mod tests {
         }
     }
 
-    /// A port with an uplink annotation ( for the topology tests ).
-    fn uplinked(port: u8, link: Option<Link>, duplex: Option<Duplex>, uplink: Uplink) -> PortMap {
+    /// A port with an uplink annotation ( for the link topology tests ).
+    fn uplinked(
+        port: u8,
+        link: Option<LinkState>,
+        duplex: Option<Duplex>,
+        uplink: Uplink,
+    ) -> PortMap {
         PortMap {
             port,
             link,
@@ -358,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn test_topology_collect_links() {
+    fn test_link_topology_collect_links() {
         // Internal link annotated on both ends ( listed once, smaller
         // endpoint on the left ), an internal link annotated on one end
         // only, and two external links.
@@ -369,7 +380,7 @@ mod tests {
             vec![
                 uplinked(
                     1,
-                    Some(Link::Speed1Gbps),
+                    Some(LinkState::Speed1Gbps),
                     Some(Duplex::Full),
                     Uplink::Internal {
                         switch: "b".to_string(),
@@ -378,7 +389,7 @@ mod tests {
                 ),
                 uplinked(
                     3,
-                    Some(Link::Speed1Gbps),
+                    Some(LinkState::Speed1Gbps),
                     Some(Duplex::Full),
                     Uplink::Internal {
                         switch: "c".to_string(),
@@ -393,7 +404,7 @@ mod tests {
             true,
             vec![uplinked(
                 2,
-                Some(Link::Speed1Gbps),
+                Some(LinkState::Speed1Gbps),
                 Some(Duplex::Full),
                 Uplink::Internal {
                     switch: "a".to_string(),
@@ -407,10 +418,10 @@ mod tests {
             true,
             vec![
                 // Not annotated: the link from a:3 is still collected.
-                port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), None),
+                port(1, Some(LinkState::Speed1Gbps), Some(Duplex::Full), None),
                 uplinked(
                     2,
-                    Some(Link::Speed100Mbps),
+                    Some(LinkState::Speed100Mbps),
                     Some(Duplex::Full),
                     Uplink::External {
                         device: "router".to_string(),
@@ -426,12 +437,18 @@ mod tests {
         // with the smaller endpoint ( a:1 ) on the left.
         let first = &links[0];
         assert_eq!(first.a.label(), "a:1");
-        assert_eq!(first.peer.as_ref().map(|e| e.label()), Some("b:2".to_string()));
+        assert_eq!(
+            first.peer.as_ref().map(|e| e.label()),
+            Some("b:2".to_string())
+        );
         assert!(first.device.is_none());
 
         let second = &links[1];
         assert_eq!(second.a.label(), "a:3");
-        assert_eq!(second.peer.as_ref().map(|e| e.label()), Some("c:1".to_string()));
+        assert_eq!(
+            second.peer.as_ref().map(|e| e.label()),
+            Some("c:1".to_string())
+        );
 
         let third = &links[2];
         assert_eq!(third.a.label(), "c:2");
@@ -450,7 +467,7 @@ mod tests {
                 vec![
                     uplinked(
                         1,
-                        Some(Link::Speed1Gbps),
+                        Some(LinkState::Speed1Gbps),
                         Some(Duplex::Full),
                         Uplink::Internal {
                             switch: "b".to_string(),
@@ -459,7 +476,7 @@ mod tests {
                     ),
                     uplinked(
                         3,
-                        Some(Link::Speed100Mbps),
+                        Some(LinkState::Speed100Mbps),
                         Some(Duplex::Full),
                         Uplink::External {
                             device: "router".to_string(),
@@ -471,13 +488,18 @@ mod tests {
                 "b",
                 "10.0.0.2",
                 true,
-                vec![port(2, Some(Link::Speed1Gbps), Some(Duplex::Full), None)],
+                vec![port(
+                    2,
+                    Some(LinkState::Speed1Gbps),
+                    Some(Duplex::Full),
+                    None,
+                )],
             ),
         ]
     }
 
     #[test]
-    fn test_topology_mermaid_graph() {
+    fn test_link_topology_mermaid_graph() {
         let maps = graph_fixture();
         let links = collect_links(&maps);
         let mermaid = mermaid_graph(&links, &maps);
@@ -486,26 +508,38 @@ mod tests {
     }
 
     #[test]
-    fn test_topology_dot_graph() {
+    fn test_link_topology_dot_graph() {
         let maps = graph_fixture();
         let links = collect_links(&maps);
         let dot = dot_graph(&links, &maps);
-        assert!(dot.contains("graph prosafe_topology {"), "{}", dot);
+        assert!(dot.contains("graph prosafe_link_topology {"), "{}", dot);
         assert!(dot.contains("\"a\";"), "{}", dot);
         assert!(dot.contains("\"b\";"), "{}", dot);
         assert!(dot.contains("\"*router\";"), "{}", dot);
-        assert!(dot.contains("\"a\" -- \"b\" [label=\"1G/f (1↔2)\"]"), "{}", dot);
-        assert!(dot.contains("\"a\" -- \"*router\" [label=\"100M/f (3)\"]"), "{}", dot);
-        assert!(dot.contains("dot -Tsvg prosafe-topology.dot"), "{}", dot);
+        assert!(
+            dot.contains("\"a\" -- \"b\" [label=\"1G/f (1↔2)\"]"),
+            "{}",
+            dot
+        );
+        assert!(
+            dot.contains("\"a\" -- \"*router\" [label=\"100M/f (3)\"]"),
+            "{}",
+            dot
+        );
+        assert!(
+            dot.contains("dot -Tsvg prosafe-link-topology.dot"),
+            "{}",
+            dot
+        );
         assert!(dot.ends_with("}\n"), "{}", dot);
     }
 
     #[test]
-    fn test_topology_graph_mismatch_label() {
+    fn test_link_topology_graph_mismatch_label() {
         // a:1 expects 1G but runs at 100M ( "!" marker ) and the ends
         // differ: the label carries both states.
         let mut maps = graph_fixture();
-        maps[0].ports[0].link = Some(Link::Speed100Mbps);
+        maps[0].ports[0].link = Some(LinkState::Speed100Mbps);
         maps[0].ports[0].expected_speed_mbps = Some(1000.0);
         let links = collect_links(&maps);
         let mermaid = mermaid_graph(&links, &maps);
@@ -515,30 +549,26 @@ mod tests {
             mermaid
         );
         let dot = dot_graph(&links, &maps);
-        assert!(
-            dot.contains("[label=\"!100M/f↔1G/f (1↔2)\"]"),
-            "{}",
-            dot
-        );
+        assert!(dot.contains("[label=\"!100M/f↔1G/f (1↔2)\"]"), "{}", dot);
     }
 
     #[test]
-    fn test_topology_graph_escapes_quotes() {
+    fn test_link_topology_graph_escapes_quotes() {
         let a = switch_map(
             "a",
             "10.0.0.1",
             true,
             vec![uplinked(
                 1,
-                Some(Link::Speed1Gbps),
+                Some(LinkState::Speed1Gbps),
                 Some(Duplex::Full),
                 Uplink::External {
                     device: "ro\"uter".to_string(),
                 },
             )],
         );
-        let links = collect_links(&[a.clone()]);
-        let mermaid = mermaid_graph(&links, &[a.clone()]);
+        let links = collect_links(std::slice::from_ref(&a));
+        let mermaid = mermaid_graph(&links, std::slice::from_ref(&a));
         assert!(mermaid.contains("ext0[\"*ro&quot;uter\"]"), "{}", mermaid);
         let dot = dot_graph(&links, &[a]);
         assert!(dot.contains("\"*ro\\\"uter\";"), "{}", dot);

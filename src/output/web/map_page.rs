@@ -1,14 +1,16 @@
 //! The web rendering of the port map ( the body of the `/` endpoint
 //! of the web server ): the switch sections with the port tables, the
-//! VLAN tables and the topology ( the Mermaid graph and the link to
-//! the live version rendered by mermaid.live ).
+//! VLAN tables, the link topology ( the Mermaid graph and the link to
+//! the live version rendered by mermaid.live ) and the VLAN topology
+//! ( a global VLAN summary and a per-VLAN member-port table ).
 
-use crate::core::map::{
-    has_vlan_table, port_vlans, state_text, vlans_text, PortMap, SwitchMap,
-};
-use crate::core::topology::{collect_links, mermaid_graph};
-use crate::core::{engine_text, Duplex, Link};
-use crate::output::web::page::html_escape;
+use crate::core::link_topology::{collect_links, mermaid_graph};
+use crate::core::map::{PortMap, SwitchMap, has_vlan_table, port_vlans, state_text, vlans_text};
+use crate::core::vlan_topology;
+use crate::core::{Duplex, Link, engine_text};
+use crate::output::web::page::{html_escape, repo_url};
+use crate::output::web::query::percent_encode;
+use std::collections::BTreeMap;
 
 /// Render the map of every switch as the body of the web page ( the /
 /// endpoint of the web server ): one section per switch with a status
@@ -16,33 +18,51 @@ use crate::output::web::page::html_escape;
 /// speed, how many differ from the expectation ), the link state of
 /// every port as a color-coded port grid ( the CSS classes `st-10g`,
 /// `st-1g`, `st-100m`, `st-10m`, `st-down` and `st-unknown` are defined
-/// in the page ) and the port names from the config file in a table
-/// with the expected and the observed link state, and ( when the switch
+/// in the page ) and the configured ports ( the port names from the
+/// config file; a port marked unused without a name keeps an empty
+/// name ) in a table with the expected and the observed link state, and ( when the switch
 /// reports one ) a VLAN table: the PVID of every port ( the VLAN of the
 /// untagged frames ), the untagged VLANs ( the member VLANs carried
 /// without an 802.1Q tag ) and the tagged ones ( carried with an
 /// 802.1Q tag ). Ports that carry an
-/// `uplink` annotation are additionally rendered as a topology section:
-/// the Mermaid description of the interconnect links, embedded in the
-/// page so that mermaid.js ( loaded from a CDN by the page ) can render
-/// it as a diagram. The page footer is a markdown block ( rendered by
-/// marked.js ) with the explanation of the port cells and the markers.
+/// `uplink` annotation are additionally rendered as a link topology
+/// section: the Mermaid description of the interconnect links, embedded
+/// in the page so that mermaid.js ( loaded from a CDN by the page ) can
+/// render it as a diagram. Switches that carry a VLAN table
+/// additionally form the VLAN topology section: the member ports of
+/// every VLAN ( with the link state of the ports ) and the connected
+/// segments of the VLANs over the uplinks that carry the VLAN, as a
+/// summary table and a detail table for each VLAN. The page footer is
+/// a markdown block ( rendered by marked.js ) with the explanation of
+/// the port cells and the markers.
 ///
 /// All user-supplied strings ( switch and port names, addresses, error
 /// messages, device names ) are HTML-escaped.
-pub fn render_web(maps: &[SwitchMap]) -> String {
+pub fn render_web(maps: &[SwitchMap], vlan_names: &BTreeMap<u16, String>) -> String {
     let mut out = String::new();
     for (i, sw) in maps.iter().enumerate() {
         out.push_str(&switch_section(sw, i));
     }
     let has_topo = !collect_links(maps).is_empty();
-    let has_vlan = maps.iter().any(|m| m.vlan.as_ref().is_some_and(has_vlan_table));
+    let has_vlan = maps
+        .iter()
+        .any(|m| m.vlan.as_ref().is_some_and(has_vlan_table));
     let has_allow_down = maps.iter().any(|m| m.ports.iter().any(|p| p.allow_down));
     let has_unused = maps.iter().any(|m| m.ports.iter().any(|p| p.unused));
-    let has_vlan_expectation =
-        maps.iter().any(|m| m.ports.iter().any(|p| p.has_vlan_expectation()));
-    if let Some(section) = topology_section(maps) {
-        out.push_str(&section);
+    let has_vlan_expectation = maps
+        .iter()
+        .any(|m| m.ports.iter().any(|p| p.has_vlan_expectation()));
+    let link_topo = if has_topo {
+        Some(link_topology_section(maps))
+    } else {
+        None
+    };
+    let vlan_topo = vlan_topology_section(maps, vlan_names);
+    if let Some(section) = &link_topo {
+        out.push_str(section);
+    }
+    if let Some(section) = &vlan_topo {
+        out.push_str(section);
     }
     out.push_str(&legend_section(
         has_topo,
@@ -50,6 +70,7 @@ pub fn render_web(maps: &[SwitchMap]) -> String {
         has_allow_down,
         has_unused,
         has_vlan_expectation,
+        vlan_topo.is_some(),
     ));
     out
 }
@@ -78,7 +99,12 @@ fn duplex_name(duplex: Duplex) -> &'static str {
 /// The human readable label of a link speed in Mbps ( the familiar
 /// names for the standard speeds, "N Mbps" for anything else ).
 fn speed_label(mbps: f64) -> String {
-    for (value, label) in [(10.0, "10M"), (100.0, "100M"), (1000.0, "1G"), (10_000.0, "10G")] {
+    for (value, label) in [
+        (10.0, "10M"),
+        (100.0, "100M"),
+        (1000.0, "1G"),
+        (10_000.0, "10G"),
+    ] {
         if (mbps - value).abs() < 1e-6 {
             return label.to_string();
         }
@@ -167,16 +193,16 @@ fn port_tooltip(p: &PortMap, switch_up: bool) -> String {
 
 /// The section of one switch of the web page: the status badge ( UP /
 /// DOWN, with the reason for a down switch ), the summary chips, the
-/// port grid and the table of the named ports. The switch name links to
+/// port grid and the table of the configured ports. The switch name links to
 /// the map of that switch alone ( ?target=<address> ).
 fn switch_section(sw: &SwitchMap, idx: usize) -> String {
-    let name = sw.name.clone().unwrap_or_else(|| "unnamed switch".to_string());
+    let name = sw
+        .name
+        .clone()
+        .unwrap_or_else(|| "unnamed switch".to_string());
     let status = if sw.up { "up" } else { "down" };
     let unexpected = sw.ports.iter().filter(|p| p.is_mismatch(sw.up)).count();
-    let target_link = format!(
-        "/?target={}",
-        url::form_urlencoded::byte_serialize(sw.address.as_bytes()).collect::<String>()
-    );
+    let target_link = format!("/?target={}", percent_encode(sw.address.as_bytes()));
 
     let mut s = format!("<section class=\"switch card {status}\" id=\"sw-{idx}\">\n");
     s.push_str("<header class=\"switch-head\">\n");
@@ -194,7 +220,10 @@ fn switch_section(sw: &SwitchMap, idx: usize) -> String {
     ));
     s.push_str("</header>\n");
     if let Some(error) = &sw.error {
-        s.push_str(&format!("<p class=\"switch-error\">{}</p>\n", html_escape(error)));
+        s.push_str(&format!(
+            "<p class=\"switch-error\">{}</p>\n",
+            html_escape(error)
+        ));
     }
     if sw.ports.is_empty() {
         s.push_str("<p class=\"muted\">( no port data )</p>\n");
@@ -238,21 +267,28 @@ fn port_cell(p: &PortMap, switch_up: bool) -> String {
         speed_class(p.link),
         html_escape(&port_tooltip(p, switch_up)),
         p.port,
-        state_text(p)
+        state_text(p.link, p.duplex)
     )
 }
 
-/// The table of the named ports of a switch ( the legend of the --map
-/// output, plus the expected and the observed link state ).
+/// The table of the configured ports of a switch ( the legend of the
+/// --map output, plus the expected and the observed link state ): the
+/// ports with a name from the config file and the ports marked unused
+/// ( an unused port without a name keeps an empty name, so its number
+/// is not missing from the table ).
 fn named_ports_table(sw: &SwitchMap) -> Option<String> {
-    let named: Vec<&PortMap> = sw.ports.iter().filter(|p| p.name.is_some()).collect();
-    if named.is_empty() {
+    let listed: Vec<&PortMap> = sw
+        .ports
+        .iter()
+        .filter(|p| p.name.is_some() || p.unused)
+        .collect();
+    if listed.is_empty() {
         return None;
     }
     let mut s = String::from(
         "<table class=\"port-names\"><thead><tr><th>Port</th><th>Name</th><th>Expected</th><th>Observed</th></tr></thead><tbody>\n",
     );
-    for p in named {
+    for p in listed {
         let mut expected = String::new();
         if let Some(speed) = p.expected_speed_mbps {
             expected.push_str(&speed_label(speed));
@@ -267,19 +303,20 @@ fn named_ports_table(sw: &SwitchMap) -> Option<String> {
             expected.push_str(" (may be down)");
         }
         if p.unused {
-            expected.push_str(" (expected to be down)");
+            expected.push_str(" (unused, expected to be down)");
         }
         s.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td><span class=\"state {}\">{}</span></td></tr>\n",
             p.port,
-            html_escape(p.name.as_ref().unwrap()),
+            // An unused port without a name keeps an empty name cell.
+            p.name.as_ref().map(|n| html_escape(n)).unwrap_or_default(),
             if expected.is_empty() {
                 "\u{2014}".to_string()
             } else {
                 expected
             },
             speed_class(p.link),
-            state_text(p)
+            state_text(p.link, p.duplex)
         ));
     }
     s.push_str("</tbody></table>\n");
@@ -296,9 +333,7 @@ fn named_ports_table(sw: &SwitchMap) -> Option<String> {
 fn vlan_table(sw: &SwitchMap) -> Option<String> {
     match &sw.vlan {
         Some(v) if v.engine == Some(0) => {
-            Some(
-                "<p class=\"muted\">vlans: engine disabled ( no VLAN data )</p>\n".to_string(),
-            )
+            Some("<p class=\"muted\">vlans: engine disabled ( no VLAN data )</p>\n".to_string())
         }
         Some(v) => {
             let engine = match v.engine {
@@ -343,8 +378,7 @@ fn vlan_table(sw: &SwitchMap) -> Option<String> {
                     ),
                     tagged_cell = cell(
                         vlans_text(&v.tagged),
-                        p.expected_tagged_vlans.is_empty()
-                            || v.tagged == p.expected_tagged_vlans
+                        p.expected_tagged_vlans.is_empty() || v.tagged == p.expected_tagged_vlans
                     )
                 ));
             }
@@ -358,28 +392,25 @@ fn vlan_table(sw: &SwitchMap) -> Option<String> {
     }
 }
 
-/// The topology section of the web page: the interconnect links of the
-/// switches ( the uplink annotations of the config file ) as a Mermaid
-/// diagram, rendered client-side by mermaid.js from the source that is
-/// embedded in the page ( in the "Mermaid source" details element, which
-/// also serves as the offline fallback ), with a copy button and a link
+/// The link topology section of the web page: the interconnect links of
+/// the switches ( the uplink annotations of the config file ) as a
+/// Mermaid diagram, rendered client-side by mermaid.js from the source
+/// that is embedded in the page ( in the "Mermaid source" details
+/// element, which also serves as the offline fallback ), with a link
 /// that opens the diagram in the mermaid.live editor. Returns None when
 /// no uplink is configured.
-fn topology_section(maps: &[SwitchMap]) -> Option<String> {
+fn link_topology_section(maps: &[SwitchMap]) -> String {
     let links = collect_links(maps);
-    if links.is_empty() {
-        return None;
-    }
     let internal = links.iter().filter(|l| l.peer.is_some()).count();
     let external = links.len() - internal;
     let graph = mermaid_graph(&links, maps);
 
-    let mut s = String::from("<section class=\"card\" id=\"topology\">\n");
-    s.push_str("<h2>Topology</h2>\n");
+    let mut s = String::from("<section class=\"card\" id=\"link-topology\">\n");
+    s.push_str("<h2>Link topology</h2>\n");
     s.push_str(&format!(
-        "<p class=\"muted\">topology: {internal} internal link(s), {external} external link(s)</p>\n"
+        "<p class=\"muted\">link topology: {internal} internal link(s), {external} external link(s)</p>\n"
     ));
-    s.push_str("<div class=\"diagram\" id=\"topo-diagram\"></div>\n");
+    s.push_str("<div class=\"diagram\" id=\"link-topo-diagram\"></div>\n");
     s.push_str("<div class=\"diagram-actions\">\n");
     s.push_str(&format!(
         "<a class=\"ext-link\" href=\"{}\" target=\"_blank\" rel=\"noopener\">Open in mermaid.live</a>\n",
@@ -387,13 +418,153 @@ fn topology_section(maps: &[SwitchMap]) -> Option<String> {
     ));
     s.push_str("<details><summary>Mermaid source</summary>\n");
     s.push_str(&format!(
-        "<pre id=\"topo-mermaid-src\" class=\"code mermaid-src\" data-target=\"topo-diagram\">{}</pre>\n",
+        "<pre id=\"link-topo-mermaid-src\" class=\"code mermaid-src\" data-target=\"link-topo-diagram\">{}</pre>\n",
         html_escape(&graph)
     ));
     s.push_str("</details>\n");
     s.push_str("</div>\n");
     s.push_str("</section>\n");
+    s
+}
+
+/// The VLAN topology section of the web page: one block per VLAN ( in
+/// VLAN ID order ) with the member ports of the VLAN on every switch —
+/// the port with the name of the switch, the link state ( the same
+/// format as the port cells ), the membership state ( U untagged / T
+/// tagged, ` ( pvid )` when the VLAN is the PVID of the port ) and the
+/// name of the port ( the end device ) — and the connected segments of
+/// the VLAN ( the `!` marker and the segments below the block when the
+/// member ports are not connected into one segment over the uplinks that
+/// carry the VLAN ). This mirrors the `list` format of the CLI output.
+/// Returns None when no switch carries a VLAN table with member ports.
+fn vlan_topology_section(maps: &[SwitchMap], vlan_names: &BTreeMap<u16, String>) -> Option<String> {
+    let vlans = vlan_topology::collect(maps, vlan_names);
+    if vlans.is_empty() {
+        return None;
+    }
+
+    let mut s = String::from("<section class=\"card\" id=\"vlan-topology\">\n");
+    s.push_str("<h2>VLAN topology</h2>\n");
+    s.push_str(&format!(
+        "<p class=\"muted\">vlan topology: {} vlan(s)</p>\n",
+        vlans.len()
+    ));
+
+    // Summary table ( VLAN, Ports, Segments )
+    s.push_str(
+        "<table class=\"port-names vlan\" id=\"vlan-summary\"><thead><tr><th>VLAN</th><th>Ports</th><th>Segments</th></tr></thead><tbody>\n"
+    );
+    for v in &vlans {
+        let segments = if v.connected() {
+            "1 segment".to_string()
+        } else {
+            format!("! {} segments", v.segments.len())
+        };
+        let cls = if v.connected() {
+            ""
+        } else {
+            " class=\"vlan-mismatch\""
+        };
+        s.push_str(&format!(
+            "<tr{cls}><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+            vlan_cell(v),
+            v.sites.len(),
+            segments
+        ));
+    }
+    s.push_str("</tbody></table>\n");
+
+    // Detail table for each VLAN, matching the per-switch VLAN tables.
+    for (i, v) in vlans.iter().enumerate() {
+        if i > 0 {
+            s.push_str("<div class=\"vlan-separator\"></div>\n");
+        }
+        s.push_str(&format!(
+            "<h3>{}</h3>\n<table class=\"port-names vlan\"><thead><tr><th>Port</th><th>Name</th><th>State</th><th>Mode</th></tr></thead><tbody>\n",
+            html_escape(&v.label())
+        ));
+        for site in &v.sites {
+            let state_class = speed_class(site.link);
+            let state_text = state_text(site.link, site.duplex);
+            let mode = mode_text(site);
+            let endpoint = html_escape(&site.endpoint());
+            let name = site
+                .name
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .map(html_escape)
+                .unwrap_or_else(|| "\u{2014}".to_string());
+            s.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td><span class=\"state {state_class}\">{}</span></td><td>{}</td></tr>\n",
+                endpoint, name, state_text, html_escape(&mode)
+            ));
+        }
+        s.push_str("</tbody></table>\n");
+        if !v.connected() {
+            let segs: Vec<String> = v
+                .segments
+                .iter()
+                .map(|g| format!("[ {} ]", g.join(", ")))
+                .collect();
+            s.push_str(&format!(
+                "<p class=\"vlan-segments\">segments: {}</p>\n",
+                segs.join("  ")
+            ));
+        }
+    }
+    // A switch with an ( active ) VLAN engine without membership data
+    // ( the membership query did not answer ) and a switch with a failed
+    // VLAN probe: the VLAN topology of that switch is incomplete.
+    let label = |sw: &SwitchMap| sw.name.clone().unwrap_or_else(|| sw.address.clone());
+    let missing: Vec<String> = maps
+        .iter()
+        .filter(|m| {
+            m.vlan
+                .as_ref()
+                .is_some_and(|v| has_vlan_table(v) && v.memberships.is_empty())
+        })
+        .map(label)
+        .collect();
+    if !missing.is_empty() {
+        s.push_str(&format!(
+            "<p class=\"muted\">( membership data missing on: {} )</p>\n",
+            missing.join(", ")
+        ));
+    }
+    let failed: Vec<String> = maps
+        .iter()
+        .filter(|m| m.vlan_error.is_some())
+        .map(label)
+        .collect();
+    if !failed.is_empty() {
+        s.push_str(&format!(
+            "<p class=\"muted\">( vlan probe failed on: {} )</p>\n",
+            failed.join(", ")
+        ));
+    }
+
+    s.push_str("</section>\n");
     Some(s)
+}
+
+/// The membership state of a member port ( "U" untagged / "T" tagged,
+/// with the PVID marker ).
+fn mode_text(s: &vlan_topology::VlanSite) -> String {
+    let mut text = s.mode().to_string();
+    if s.pvid {
+        text.push_str(" ( pvid )");
+    }
+    text
+}
+
+/// The cell of the VLAN column of the VLAN summary table ( the number
+/// of the VLAN, with the name from the config file in parentheses when
+/// it is named ).
+fn vlan_cell(v: &vlan_topology::Vlan) -> String {
+    match &v.name {
+        Some(name) => format!("{} ({})", v.vlan, html_escape(name)),
+        None => v.vlan.to_string(),
+    }
 }
 
 /// A link that opens the topology diagram in the mermaid.live editor:
@@ -446,61 +617,54 @@ fn base64url(input: &[u8]) -> String {
     out
 }
 
-/// The footer of the web page: the explanation of the port cells and
-/// the markers ( the footer of the --map output ) as a markdown block,
-/// which the page renders with marked.js ( when it could be loaded from
-/// the CDN; without it, the raw markdown stays visible ).
+/// The footer legend, split into short, conditional explanations so it
+/// remains scannable as the map features vary.
 fn legend_section(
     has_topo: bool,
     has_vlan: bool,
     has_allow_down: bool,
     has_unused: bool,
     has_vlan_expectation: bool,
+    has_vlan_topo: bool,
 ) -> String {
-    let mut md = String::from(
-        "**Legend** \u{2014} the port cell shows the port number and the link state \
-         ( speed + duplex, `f`: full, `h`: half ): `down` is a down link, `???` an unknown \
-         state ( e.g. the switch is down ), and `!` marks a port that differs from the \
-         expected speed / duplex of the config file.",
+    let mut out = format!(
+        "<footer class=\"legend\"><div class=\"legend-heading\"><h2>Legend</h2><a href=\"{}\">prosafe_exporter</a></div><div class=\"legend-grid\">\n",
+        repo_url()
+    );
+    out.push_str(
+        "<section class=\"legend-item\"><h3>Port state</h3><p>Each port cell shows its link speed and duplex: <code>f</code> full, <code>h</code> half. <code>down</code> means no link; <code>???</code> means unknown. <code>!</code> marks a link that differs from its configured expectation.</p></section>\n",
     );
     if has_vlan {
-        md.push_str(
-            " The VLAN table lists the PVID ( the VLAN of the untagged frames, i.e. the \
-             VLAN the port is connected to ), the untagged VLANs ( the member VLANs \
-             carried without an 802.1Q tag on the port ) and the tagged VLANs ( carried \
-             with an 802.1Q tag ).",
+        out.push_str(
+            "<section class=\"legend-item\"><h3>VLAN table</h3><p><strong>PVID</strong> is the VLAN for untagged frames. <strong>Untagged</strong> VLANs travel without an 802.1Q tag; <strong>tagged</strong> VLANs travel with one.</p>",
         );
         if has_vlan_expectation {
-            md.push_str(
-                " A `!` before a value marks a cell that differs from the expected VLAN \
-                 configuration of the config file.",
-            );
+            out.push_str("<p><code>!</code> marks a value that differs from the configured VLAN expectation.</p>");
         }
+        out.push_str("</section>\n");
     }
-    if has_allow_down {
-        md.push_str(
-            " Ports marked as `allow_down` in the config file may be down without being marked \
-             as unexpected ( e.g. a notebook that is powered off at night ); the expected \
-             speed / duplex still applies when the link is up.",
-        );
-    }
-    if has_unused {
-        md.push_str(
-            " Ports marked as `unused` in the config file are free ports: a down link is the \
-             expected state, an up link is marked as unexpected.",
-        );
+    if has_allow_down || has_unused {
+        out.push_str("<section class=\"legend-item\"><h3>Port configuration</h3><ul>");
+        if has_allow_down {
+            out.push_str("<li><code>allow_down</code>: a down link is allowed; expected speed and duplex still apply when up.</li>");
+        }
+        if has_unused {
+            out.push_str("<li><code>unused</code>: the port is free, so down is expected and up is unexpected.</li>");
+        }
+        out.push_str("</ul></section>\n");
     }
     if has_topo {
-        md.push_str(
-            " In the topology, `*` marks an external link ( a device outside the switch set, \
-             e.g. a router or a WLAN access point ).",
+        out.push_str(
+            "<section class=\"legend-item\"><h3>Link topology</h3><p><code>*</code> identifies an external device outside the switch set, such as a router or access point.</p></section>\n",
         );
     }
-    md.push_str("\n\n[prosafe_exporter](https://github.com/dalance/prosafe_exporter)");
-    format!(
-        "<footer class=\"legend\"><div class=\"md\">{}</div></footer>\n",
-        html_escape(&md)
-    )
+    if has_vlan_topo {
+        out.push_str(
+            "<section class=\"legend-item\"><h3>VLAN topology</h3><p><code>U</code> is an untagged member; <code>T</code> is a tagged member. <code>(pvid)</code> marks the port's PVID. <code>!</code> marks a VLAN split across multiple disconnected segments.</p></section>\n",
+        );
+    }
+    out.push_str("</div></footer>\n");
+    out
 }
 
 #[cfg(test)]
@@ -508,7 +672,7 @@ mod tests {
     use super::*;
     use crate::config::Uplink;
     use crate::core::stats::{Duplex, Link, VlanMembership, VlanPvid, VlanStats};
-    use crate::output::cli::{render_with, TopoFormat};
+    use crate::output::cli::{TopoFormat, render_with};
 
     fn port(port: u8, link: Option<Link>, duplex: Option<Duplex>, name: Option<&str>) -> PortMap {
         PortMap {
@@ -583,7 +747,7 @@ mod tests {
         }
     }
 
-    /// Two switches with one internal and one external link ( the test    /// Two switches with one internal and one external link ( the test
+    /// Two switches with one internal and one external link ( the test
     /// fixture of the graph format tests ).
     fn graph_fixture() -> Vec<SwitchMap> {
         vec![
@@ -627,9 +791,18 @@ mod tests {
         VlanStats {
             engine: Some(4),
             pvids: vec![
-                VlanPvid { port_no: 1, pvid: 1 },
-                VlanPvid { port_no: 2, pvid: 1 },
-                VlanPvid { port_no: 3, pvid: 100 },
+                VlanPvid {
+                    port_no: 1,
+                    pvid: 1,
+                },
+                VlanPvid {
+                    port_no: 2,
+                    pvid: 1,
+                },
+                VlanPvid {
+                    port_no: 3,
+                    pvid: 100,
+                },
             ],
             memberships: vec![
                 VlanMembership {
@@ -649,7 +822,12 @@ mod tests {
     #[test]
     fn test_render_web() {
         let ports = vec![
-            port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), Some("PC <A> & B")),
+            port(
+                1,
+                Some(Link::Speed1Gbps),
+                Some(Duplex::Full),
+                Some("PC <A> & B"),
+            ),
             port(2, Some(Link::None), None, None),
         ];
         let sw = SwitchMap {
@@ -662,14 +840,30 @@ mod tests {
             vlan_error: None,
         };
 
-        let html = render_web(&[sw]);
+        let html = render_web(&[sw], &BTreeMap::new());
 
         // The port cells carry the class of the link state ( and the
         // port number and state text of the --map port cells ).
-        assert!(html.contains(r#"<div class="port st-1g" title=""#), "{}", html);
-        assert!(html.contains(r#"<span class="port-state">1G/f</span>"#), "{}", html);
-        assert!(html.contains(r#"<div class="port st-down" title=""#), "{}", html);
-        assert!(html.contains(r#"<span class="port-state">down</span>"#), "{}", html);
+        assert!(
+            html.contains(r#"<div class="port st-1g" title=""#),
+            "{}",
+            html
+        );
+        assert!(
+            html.contains(r#"<span class="port-state">1G/f</span>"#),
+            "{}",
+            html
+        );
+        assert!(
+            html.contains(r#"<div class="port st-down" title=""#),
+            "{}",
+            html
+        );
+        assert!(
+            html.contains(r#"<span class="port-state">down</span>"#),
+            "{}",
+            html
+        );
         // The HTML special characters of the port name are escaped ( in
         // the tooltip and the port table ) and no raw angle brackets of
         // the name survive.
@@ -678,17 +872,35 @@ mod tests {
         // The switch section carries the name, the address, the UP
         // badge and the summary chips.
         assert!(html.contains(">s</a>"), "{}", html);
-        assert!(html.contains(r#"<code class="switch-addr">10.0.0.9:eth0</code>"#), "{}", html);
-        assert!(html.contains(r#"<span class="badge up">UP</span>"#), "{}", html);
+        assert!(
+            html.contains(r#"<code class="switch-addr">10.0.0.9:eth0</code>"#),
+            "{}",
+            html
+        );
+        assert!(
+            html.contains(r#"<span class="badge up">UP</span>"#),
+            "{}",
+            html
+        );
         assert!(html.contains("1/2 ports up"), "{}", html);
         assert!(html.contains("1×1G"), "{}", html);
         // The switch name links to the map of that switch alone.
-        assert!(html.contains(r#"href="/?target=10.0.0.9%3Aeth0""#), "{}", html);
-        // No ANSI escapes survive, and the legend is embedded as a
-        // markdown block ( rendered by marked.js in the page ).
+        assert!(
+            html.contains(r#"href="/?target=10.0.0.9%3Aeth0""#),
+            "{}",
+            html
+        );
+        // No ANSI escapes survive, and the legend is rendered as
+        // grouped, readable sections.
         assert!(!html.contains('\u{1b}'), "{}", html);
-        assert!(html.contains("<footer class=\"legend\"><div class=\"md\">"), "{}", html);
-        assert!(html.contains("**Legend**"), "{}", html);
+        assert!(
+            html.contains("<footer class=\"legend\"><div class=\"legend-heading\">"),
+            "{}",
+            html
+        );
+        assert!(html.contains("<h2>Legend</h2>"), "{}", html);
+        assert!(html.contains("class=\"legend-grid\""), "{}", html);
+        assert!(html.contains("<h3>Port state</h3>"), "{}", html);
     }
 
     #[test]
@@ -701,8 +913,20 @@ mod tests {
             up: true,
             error: None,
             ports: vec![
-                expected(1, Some(Link::Speed100Mbps), Some(Duplex::Full), Some(1000.0), None),
-                expected(2, Some(Link::Speed1Gbps), Some(Duplex::Full), Some(1000.0), None),
+                expected(
+                    1,
+                    Some(Link::Speed100Mbps),
+                    Some(Duplex::Full),
+                    Some(1000.0),
+                    None,
+                ),
+                expected(
+                    2,
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                    Some(1000.0),
+                    None,
+                ),
             ],
             vlan: None,
             vlan_error: None,
@@ -720,31 +944,39 @@ mod tests {
             vlan_error: None,
         };
 
-        let html = render_web(&[a, b]);
+        let html = render_web(&[a, b], &BTreeMap::new());
 
-        assert!(html.contains(r#"<div class="port st-100m mismatch" title=""#), "{}", html);
-        assert!(html.contains(r#"<div class="port st-1g" title=""#), "{}", html);
-        assert!(html.contains(r#"<div class="port st-unknown" title=""#), "{}", html);
-        assert!(html.contains(r#"<span class="badge down">DOWN</span>"#), "{}", html);
-        assert!(html.contains("no response from 10.0.0.2"), "{}", html);
-        assert!(html.contains("1 unexpected"), "{}", html);
-        // The tooltip carries the expectation and the mismatch note.
         assert!(
-            html.contains("( expected: 1G )"),
+            html.contains(r#"<div class="port st-100m mismatch" title=""#),
             "{}",
             html
         );
+        assert!(
+            html.contains(r#"<div class="port st-1g" title=""#),
+            "{}",
+            html
+        );
+        assert!(
+            html.contains(r#"<div class="port st-unknown" title=""#),
+            "{}",
+            html
+        );
+        assert!(
+            html.contains(r#"<span class="badge down">DOWN</span>"#),
+            "{}",
+            html
+        );
+        assert!(html.contains("no response from 10.0.0.2"), "{}", html);
+        assert!(html.contains("1 unexpected"), "{}", html);
+        // The tooltip carries the expectation and the mismatch note.
+        assert!(html.contains("( expected: 1G )"), "{}", html);
         assert!(
             html.contains("differs from the expectation of the config file"),
             "{}",
             html
         );
         // The port table shows the expected and the observed state.
-        assert!(
-            html.contains(r#"<table class="port-names">"#),
-            "{}",
-            html
-        );
+        assert!(html.contains(r#"<table class="port-names">"#), "{}", html);
         // The port table carries the expected and the observed state
         // ( the observed state colored like the port cells ).
         assert!(
@@ -756,12 +988,46 @@ mod tests {
     }
 
     #[test]
-    fn test_render_web_topology() {
-        let maps = graph_fixture();
-        let html = render_web(&maps);
+    fn test_render_web_unused_port_without_name() {
+        // Port 2 is marked unused and carries no name: the port table
+        // keeps its name cell empty and notes the unused expectation
+        // ( expected to be down ), so the port number is not missing
+        // from the table.
+        let mut ports = vec![
+            port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), Some("PC")),
+            port(2, Some(Link::None), None, None),
+            port(
+                3,
+                Some(Link::Speed1Gbps),
+                Some(Duplex::Full),
+                Some("server"),
+            ),
+        ];
+        ports[1].unused = true;
+        let sw = switch_map("s", "10.0.0.9", true, ports);
 
+        let html = render_web(&[sw], &BTreeMap::new());
+
+        assert!(html.contains("<tr><td>1</td><td>PC</td>"), "{}", html);
         assert!(
-            html.contains("topology: 1 internal link(s), 1 external link(s)"),
+            html.contains(
+                "<tr><td>2</td><td></td><td> (unused, expected to be down)</td><td><span class=\"state st-down\">down</span></td></tr>"
+            ),
+            "{}",
+            html
+        );
+        assert!(html.contains("<tr><td>3</td><td>server</td>"), "{}", html);
+    }
+
+    #[test]
+    fn test_render_web_link_topology() {
+        let maps = graph_fixture();
+        let html = render_web(&maps, &BTreeMap::new());
+
+        assert!(html.contains("id=\"link-topology\""), "{}", html);
+        assert!(html.contains("<h2>Link topology</h2>"), "{}", html);
+        assert!(
+            html.contains("link topology: 1 internal link(s), 1 external link(s)"),
             "{}",
             html
         );
@@ -770,7 +1036,7 @@ mod tests {
         assert!(html.contains("graph LR"), "{}", html);
         assert!(
             html.contains(
-                r#"<pre id="topo-mermaid-src" class="code mermaid-src" data-target="topo-diagram">"#
+                r#"<pre id="link-topo-mermaid-src" class="code mermaid-src" data-target="link-topo-diagram">"#
             ),
             "{}",
             html
@@ -785,6 +1051,234 @@ mod tests {
     }
 
     #[test]
+    fn test_render_web_vlan_topology() {
+        // One switch with a VLAN table ( vlan_fixture: VLAN 1 on ports
+        // 1-4, VLAN 100 on ports 2 ( tagged ) and 3 ( untagged, the
+        // PVID ) ) and the router at port 3 ( an external uplink ) :
+        // both VLANs are one segment ( the router is part of the
+        // segments of VLAN 100, which is the PVID of port 3 ).
+        let mut sw = switch_map(
+            "s",
+            "10.0.0.9",
+            true,
+            vec![
+                port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), Some("PC")),
+                {
+                    let mut p = port(2, Some(Link::Speed1Gbps), Some(Duplex::Full), None);
+                    p.uplink = Some(Uplink::Internal {
+                        switch: "a".to_string(),
+                        port: 1,
+                    });
+                    p
+                },
+                {
+                    let mut p = port(3, Some(Link::Speed100Mbps), Some(Duplex::Full), None);
+                    p.uplink = Some(Uplink::External {
+                        device: "router".to_string(),
+                    });
+                    p
+                },
+                port(4, Some(Link::Speed1Gbps), Some(Duplex::Full), None),
+            ],
+        );
+        sw.vlan = Some(vlan_fixture());
+
+        let html = render_web(&[sw], &BTreeMap::new());
+
+        assert!(html.contains("id=\"vlan-topology\""), "{}", html);
+        assert!(html.contains("<h2>VLAN topology</h2>"), "{}", html);
+        assert!(html.contains("vlan topology: 2 vlan(s)"), "{}", html);
+        // Summary table: VLAN, Ports, Segments
+        assert!(html.contains("id=\"vlan-summary\""), "{}", html);
+        assert!(
+            html.contains("<th>VLAN</th><th>Ports</th><th>Segments</th>"),
+            "{}",
+            html
+        );
+        assert!(
+            html.contains("<td>1</td><td>4</td><td>1 segment</td>"),
+            "{}",
+            html
+        );
+        assert!(
+            html.contains("<td>100</td><td>2</td><td>1 segment</td>"),
+            "{}",
+            html
+        );
+        // Each VLAN has a detail table listing endpoint, name, link state,
+        // and membership mode.
+        assert!(html.contains("<h3>VLAN 1</h3>"), "{}", html);
+        assert!(html.contains("<h3>VLAN 100</h3>"), "{}", html);
+        assert!(
+            html.contains("<th>Port</th><th>Name</th><th>State</th><th>Mode</th>"),
+            "{}",
+            html
+        );
+        assert!(html.contains("<td>s:1</td><td>PC</td><td><span class=\"state st-1g\">1G/f</span></td><td>U ( pvid )</td>"), "{}", html);
+        assert!(
+            html.contains(
+                "<td>s:2</td><td>—</td><td><span class=\"state st-1g\">1G/f</span></td><td>T</td>"
+            ),
+            "{}",
+            html
+        );
+        // No mermaid diagram anymore
+        assert!(!html.contains("vlan-topo-diagram"), "{}", html);
+        assert!(!html.contains("vlan-topo-mermaid-src"), "{}", html);
+        // The legend explains the membership states and disconnected VLAN marker.
+        assert!(html.contains("<h3>VLAN topology</h3>"), "{}", html);
+        assert!(
+            html.contains("<code>U</code> is an untagged member"),
+            "{}",
+            html
+        );
+        assert!(html.contains("multiple disconnected segments"), "{}", html);
+    }
+
+    #[test]
+    fn test_render_web_vlan_topology_named() {
+        let mut sw = switch_map(
+            "s",
+            "10.0.0.9",
+            true,
+            vec![
+                port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), Some("PC")),
+                port(2, Some(Link::Speed1Gbps), Some(Duplex::Full), None),
+                port(3, Some(Link::Speed100Mbps), Some(Duplex::Full), None),
+                port(4, Some(Link::Speed1Gbps), Some(Duplex::Full), None),
+            ],
+        );
+        sw.vlan = Some(vlan_fixture());
+
+        let mut names = BTreeMap::new();
+        names.insert(100u16, "VoIP".to_string());
+        let html = render_web(&[sw], &names);
+
+        // The name of the VLAN ( from the [vlans] section of the config
+        // file ) is shown in the summary table and in the heading of the
+        // detail table; the unnamed VLAN keeps the plain form.
+        // The VLAN column of the summary table carries the name in
+        // parentheses; the unnamed VLAN keeps the plain number.
+        let summary = html.split("id=\"vlan-summary\"").nth(1).unwrap();
+        assert!(summary.contains("<td>1</td><td>4</td>"), "{}", summary);
+        assert!(
+            summary.contains("<td>100 (VoIP)</td><td>2</td>"),
+            "{}",
+            summary
+        );
+        // The heading of the detail table carries the name as well.
+        assert!(html.contains("<h3>VLAN 1</h3>"), "{}", html);
+        assert!(html.contains("<h3>VLAN 100 (VoIP)</h3>"), "{}", html);
+    }
+
+    #[test]
+    fn test_render_web_vlan_topology_disconnected() {
+        // s ( vlan_fixture: VLAN 1 on ports 1-4, VLAN 100 on ports 2 ( tagged )
+        // and 3 ( untagged, the PVID ), the router at port 3 ) is linked to a
+        // at s:2 <-> a:1. VLAN 1 crosses the uplink ( both ends are members ),
+        // but VLAN 100 does not ( a:1 is not a member ): the segments of VLAN
+        // 100 are [ s, *router ] and [ a ] ( the VLAN is not connected ).
+        let mut s = switch_map(
+            "s",
+            "10.0.0.9",
+            true,
+            vec![
+                port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), Some("PC")),
+                uplinked(
+                    2,
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                    Uplink::Internal {
+                        switch: "a".to_string(),
+                        port: 1,
+                    },
+                ),
+                uplinked(
+                    3,
+                    Some(Link::Speed100Mbps),
+                    Some(Duplex::Full),
+                    Uplink::External {
+                        device: "router".to_string(),
+                    },
+                ),
+                port(4, Some(Link::Speed1Gbps), Some(Duplex::Full), None),
+            ],
+        );
+        s.vlan = Some(vlan_fixture());
+        let mut a = switch_map(
+            "a",
+            "10.0.0.1",
+            true,
+            vec![
+                uplinked(
+                    1,
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                    Uplink::Internal {
+                        switch: "s".to_string(),
+                        port: 2,
+                    },
+                ),
+                port(5, Some(Link::Speed1Gbps), Some(Duplex::Full), Some("Phone")),
+            ],
+        );
+        a.vlan = Some(VlanStats {
+            engine: Some(4),
+            pvids: vec![
+                VlanPvid {
+                    port_no: 1,
+                    pvid: 1,
+                },
+                VlanPvid {
+                    port_no: 5,
+                    pvid: 100,
+                },
+            ],
+            memberships: vec![
+                VlanMembership {
+                    vlan: 1,
+                    member_ports: vec![1],
+                    tagged_ports: Vec::new(),
+                },
+                VlanMembership {
+                    vlan: 100,
+                    member_ports: vec![5],
+                    tagged_ports: Vec::new(),
+                },
+            ],
+        });
+
+        let html = render_web(&[s, a], &BTreeMap::new());
+        // VLAN 1 crosses the uplink: one segment ( s, a and the router
+        // of port 3, which is a member of VLAN 1 ).
+        assert!(
+            html.contains("<td>1</td><td>5</td><td>1 segment</td>"),
+            "{}",
+            html
+        );
+        // VLAN 100 does not cross the uplink: two segments, marked with
+        // the "!" marker and the warning class ( as in the CLI output ).
+        assert!(html.contains(r#"<tr class="vlan-mismatch">"#), "{}", html);
+        assert!(
+            html.contains("<td>100</td><td>3</td><td>! 2 segments</td>"),
+            "{}",
+            html
+        );
+        // Detailed member ports are rendered in per-VLAN tables, with
+        // disconnected segment details below the affected VLAN.
+        assert!(html.contains("<h3>VLAN 1</h3>"), "{}", html);
+        assert!(html.contains("<h3>VLAN 100</h3>"), "{}", html);
+        assert!(
+            html.contains("<th>Port</th><th>Name</th><th>State</th><th>Mode</th>"),
+            "{}",
+            html
+        );
+        assert!(html.contains("<td>a:5</td><td>Phone</td>"), "{}", html);
+        assert!(html.contains("segments: [ s, *router ]  [ a ]"), "{}", html);
+        // The legend explains the disconnected VLAN marker.
+        assert!(html.contains("multiple disconnected segments"), "{}", html);
+    }
+    #[test]
     fn test_render_web_no_topology_without_uplinks() {
         let a = switch_map(
             "a",
@@ -792,12 +1286,14 @@ mod tests {
             true,
             vec![port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), None)],
         );
-        let html = render_web(&[a]);
-        // No uplink annotations: no topology section and no external-
-        // link line in the legend.
+        let html = render_web(&[a], &BTreeMap::new());
+        // No uplink annotations and no VLAN data: no link topology
+        // section, no VLAN topology section and no external-link line
+        // in the legend.
         assert!(!html.contains("topology:"), "{}", html);
         assert!(!html.contains("topo-diagram"), "{}", html);
         assert!(!html.contains("external link"), "{}", html);
+        assert!(!html.contains("vlan-topology"), "{}", html);
     }
 
     #[test]
@@ -830,13 +1326,19 @@ mod tests {
     }
 
     #[test]
-    fn test_topology_all_formats() {
+    fn test_link_topology_all_formats() {
         let maps = graph_fixture();
-        let out = render_with(&maps, false, TopoFormat::All);
+        let out = render_with(
+            &maps,
+            &BTreeMap::new(),
+            false,
+            TopoFormat::All,
+            TopoFormat::List,
+        );
         assert!(out.contains("internal links:"), "{}", out);
         assert!(out.contains("external links:"), "{}", out);
         assert!(out.contains("```mermaid\ngraph LR"), "{}", out);
-        assert!(out.contains("graph prosafe_topology {"), "{}", out);
+        assert!(out.contains("graph prosafe_link_topology {"), "{}", out);
     }
 
     #[test]
@@ -852,18 +1354,31 @@ mod tests {
         );
         sw.vlan = Some(vlan_fixture());
 
-        let html = render_web(&[sw]);
+        let html = render_web(&[sw], &BTreeMap::new());
 
-        assert!(html.contains("vlans ( engine: 802.1Q advanced )"), "{}", html);
-        assert!(html.contains(r#"<table class="port-names vlan">"#), "{}", html);
+        assert!(
+            html.contains("vlans ( engine: 802.1Q advanced )"),
+            "{}",
+            html
+        );
+        assert!(
+            html.contains(r#"<table class="port-names vlan">"#),
+            "{}",
+            html
+        );
         assert!(html.contains("<th>Untagged</th>"), "{}", html);
         // The row of port 2 carries the PVID ( 1 ), the untagged VLAN
         // ( 1 ) and the tagged one ( 100 ).
         let row = html.lines().find(|l| l.contains("<td>2</td>")).unwrap();
         assert!(row.contains("<td>1</td>"), "{row}");
         assert!(row.contains("<td>100</td>"), "{row}");
-        // The legend explains the columns of the VLAN table.
-        assert!(html.contains("The VLAN table lists the PVID"), "{}", html);
+        // The legend explains the VLAN table columns.
+        assert!(html.contains("<h3>VLAN table</h3>"), "{}", html);
+        assert!(
+            html.contains("PVID</strong> is the VLAN for untagged frames"),
+            "{}",
+            html
+        );
     }
 
     #[test]
@@ -894,23 +1409,43 @@ mod tests {
         let p3 = sw.ports.iter_mut().find(|p| p.port == 3).unwrap();
         p3.unused = true;
 
-        let html = render_web(&[sw]);
+        let html = render_web(&[sw], &BTreeMap::new());
 
         // The mismatching cells of port 1 carry the vlan-mismatch class.
         let row1 = html
             .lines()
             .find(|l| l.contains("<td>1</td>") && l.contains("vlan-mismatch"))
             .expect("a VLAN row of port 1 with a mismatching cell");
-        assert!(row1.contains(r#"<td class="vlan-mismatch">!1</td>"#), "{row1}");
+        assert!(
+            row1.contains(r#"<td class="vlan-mismatch">!1</td>"#),
+            "{row1}"
+        );
         // The matching row of port 2 is unmarked.
         let row2 = html.lines().find(|l| l.contains("<td>2</td>")).unwrap();
         assert!(!row2.contains("vlan-mismatch"), "{row2}");
-        // The legend explains the "!" marker and the unused ports.
-        assert!(html.contains("differs from the expected VLAN configuration"), "{}", html);
-        assert!(html.contains("free ports: a down link is the expected state"), "{}", html);
+        // The legend explains VLAN mismatch and unused-port markers.
+        assert!(
+            html.contains("differs from the configured VLAN expectation"),
+            "{}",
+            html
+        );
+        assert!(
+            html.contains("<code>unused</code>: the port is free"),
+            "{}",
+            html
+        );
         // The tooltip of the unused port explains the expected state.
-        assert!(html.contains("unused: the port is expected to be down"), "{}", html);
-        // The port name table of the unused port notes the expectation.
-        assert!(html.contains("(expected to be down)"), "{}", html);
+        assert!(
+            html.contains("unused: the port is expected to be down"),
+            "{}",
+            html
+        );
+        // The port name table of the unused port notes the expectation
+        // ( unused, expected to be down ).
+        assert!(
+            html.contains("(unused, expected to be down)"),
+            "{}",
+            html
+        );
     }
 }

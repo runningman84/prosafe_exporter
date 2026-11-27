@@ -1,0 +1,34 @@
+# Speed up cargo builds on multi-core systems
+[build]
+# Per-machine build parallelism override: set `jobs` to the core count of the
+# build host ( the default of one job per CPU is fine otherwise ). Kept
+# commented out in the repository so it does not surprise other machines.
+# jobs = 16
+
+# Use rust-lld linker (faster than system ld) - install lld package to enable
+# rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+# Enable parallel frontend (unstable, requires nightly)
+# rustflags = ["-Z", "threads=16"]
+
+[profile.release]
+# Faster linking
+lto = "thin"
+codegen-units = 16
+
+# Faster incremental builds
+[profile.dev]
+debug = 1  # line tables only, not full debuginfo
+split-debuginfo = "unpacked"  # faster on Linux
+codegen-units = 16
+
+# Cache cargo build artifacts across projects
+[cache]
+# shared = true  # requires nightly
+
+# Use sccache if available (distributed compilation cache)
+# wrapper = "sccache"
+
+# For CI: pre-fetch dependencies
+# [net]
+# git-fetch-with-cli = true

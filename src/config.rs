@@ -1,6 +1,9 @@
 //! Configuration file: named switches and ports, the expected link
-//! speed of each port and the uplink annotations ( used for the
-//! topology section of the --map output ).
+//! speed of each port, the uplink annotations ( used for the link
+//! topology and the VLAN topology sections of the --map output ) and
+//! the human readable names of the VLANs ( shown in the VLAN topology
+//! section of the --map output and as the vlan_name label of
+//! prosafe_vlan_segments ).
 //!
 //! The file uses the TOML format:
 //!
@@ -17,6 +20,9 @@
 //! [switches.core.ports.2]
 //! name = "rack-1"
 //! expected_speed_mbps = 1000
+//!
+//! [vlans]
+//! 100 = "VoIP"
 //! ```
 
 use crate::core::Duplex;
@@ -30,7 +36,8 @@ use std::path::Path;
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// The uplink annotation of a port: what the other end of the cable is.
-/// Shown in the topology section of the --map output.
+/// Shown in the link topology and the VLAN topology sections of the
+/// --map output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Uplink {
     /// A link to a port of another switch of the config file ( the
@@ -77,7 +84,8 @@ pub struct PortConfig {
     /// appear in both this list and `expected_untagged_vlans` ).
     pub expected_tagged_vlans: Vec<u16>,
     /// The uplink annotation of the port ( if any ): what the other end
-    /// of the cable is ( shown in the topology section of --map ).
+    /// of the cable is ( shown in the link topology and the VLAN
+    /// topology sections of --map ).
     pub uplink: Option<Uplink>,
     /// True when the port is allowed to be down ( e.g. a device that is
     /// powered off at night ): a down link is not a mismatch, but the
@@ -132,6 +140,12 @@ pub struct Switch {
 pub struct Config {
     /// The switches of the config file.
     pub switches: Vec<Switch>,
+    /// The human readable names of the VLANs ( the [vlans] section of
+    /// the config file ): the name of a VLAN, shown in the VLAN
+    /// topology section of the --map output ( the list and the graph
+    /// formats ) and as the vlan_name label of prosafe_vlan_segments
+    /// ( empty when the VLAN is unnamed ).
+    pub vlan_names: BTreeMap<u16, String>,
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -143,6 +157,8 @@ pub struct Config {
 struct RawConfig {
     #[serde(default)]
     switches: BTreeMap<String, RawSwitch>,
+    #[serde(default)]
+    vlans: BTreeMap<u64, String>,
 }
 
 #[derive(Deserialize)]
@@ -184,7 +200,12 @@ const VLAN_ID_RANGE: std::ops::RangeInclusive<u64> = 1..=4094;
 /// Parse the value of an `expected_untagged_vlans` / `expected_tagged_vlans`
 /// field of a port: a list of VLAN IDs ( 1..=4094, no duplicates ),
 /// returned sorted ascending.
-fn parse_vlan_list(raw: &[u64], field: &str, switch_name: &str, port: u8) -> Result<Vec<u16>, String> {
+fn parse_vlan_list(
+    raw: &[u64],
+    field: &str,
+    switch_name: &str,
+    port: u8,
+) -> Result<Vec<u16>, String> {
     let mut seen = BTreeSet::new();
     let mut vlans = Vec::with_capacity(raw.len());
     for &vlan in raw {
@@ -204,6 +225,30 @@ fn parse_vlan_list(raw: &[u64], field: &str, switch_name: &str, port: u8) -> Res
     }
     vlans.sort_unstable();
     Ok(vlans)
+}
+
+/// Parse the `[vlans]` section of the config file: the human readable
+/// names of the VLANs ( the key is the VLAN ID, 1-4094, the value the
+/// name ). Duplicate IDs are rejected by the TOML parser.
+fn parse_vlan_names(raw: BTreeMap<u64, String>) -> Result<BTreeMap<u16, String>, String> {
+    let mut names: BTreeMap<u16, String> = BTreeMap::new();
+    for (id, name) in raw {
+        if !VLAN_ID_RANGE.contains(&id) {
+            return Err(format!(
+                "the config file has an invalid VLAN ID {} in the [vlans] section ( must be a number between 1 and 4094 )",
+                id
+            ));
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(format!(
+                "the config file has an empty VLAN name for VLAN {} in the [vlans] section",
+                id
+            ));
+        }
+        names.insert(id as u16, name.to_string());
+    }
+    Ok(names)
 }
 
 /// Parse the value of an `uplink` field of a port: `external:<device>`
@@ -258,6 +303,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
     let raw: RawConfig =
         toml::from_str(text).map_err(|e| format!("failed to parse config file: {}", e))?;
 
+    let vlan_names = parse_vlan_names(raw.vlans)?;
+
     let mut switches = Vec::with_capacity(raw.switches.len());
     // The target addresses of the switches seen so far ( for duplicate
     // detection ).
@@ -267,7 +314,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
         if name.trim().is_empty() {
             return Err("the config file has a switch with an empty name".to_string());
         }
-        let target = sw.target
+        let target = sw
+            .target
             .as_deref()
             .map(str::trim)
             .unwrap_or("")
@@ -293,7 +341,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
                     return Err(format!(
                         "switch '{}' in the config file: port '{}' is not a number between 1 and 255",
                         name, port_key
-                    ))
+                    ));
                 }
             };
             if p.name.is_none()
@@ -317,7 +365,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
                     return Err(format!(
                         "switch '{}' in the config file: port {} has an invalid expected_speed_mbps ( must be a positive number )",
                         name, port
-                    ))
+                    ));
                 }
                 None => None,
             };
@@ -328,7 +376,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
                     return Err(format!(
                         "switch '{}' in the config file: port {} has an invalid expected_duplex ( must be 'full' or 'half' )",
                         name, port
-                    ))
+                    ));
                 }
                 None => None,
             };
@@ -338,14 +386,22 @@ pub fn parse(text: &str) -> Result<Config, String> {
                     return Err(format!(
                         "switch '{}' in the config file: port {} has an invalid expected_pvid {} ( must be a number between 1 and 4094 )",
                         name, port, vlan
-                    ))
+                    ));
                 }
                 None => None,
             };
-            let expected_untagged_vlans =
-                parse_vlan_list(&p.expected_untagged_vlans, "expected_untagged_vlans", &name, port)?;
-            let expected_tagged_vlans =
-                parse_vlan_list(&p.expected_tagged_vlans, "expected_tagged_vlans", &name, port)?;
+            let expected_untagged_vlans = parse_vlan_list(
+                &p.expected_untagged_vlans,
+                "expected_untagged_vlans",
+                &name,
+                port,
+            )?;
+            let expected_tagged_vlans = parse_vlan_list(
+                &p.expected_tagged_vlans,
+                "expected_tagged_vlans",
+                &name,
+                port,
+            )?;
             if let Some(vlan) = expected_untagged_vlans
                 .iter()
                 .copied()
@@ -386,7 +442,11 @@ pub fn parse(text: &str) -> Result<Config, String> {
             }
         }
 
-        switches.push(Switch { name, target, ports });
+        switches.push(Switch {
+            name,
+            target,
+            ports,
+        });
     }
 
     // The uplink annotations: an internal uplink must reference a switch
@@ -398,7 +458,11 @@ pub fn parse(text: &str) -> Result<Config, String> {
             let Some(uplink) = pc.uplink.as_ref() else {
                 continue;
             };
-            let Uplink::Internal { switch: peer, port: peer_port } = uplink else {
+            let Uplink::Internal {
+                switch: peer,
+                port: peer_port,
+            } = uplink
+            else {
                 continue;
             };
             if !switch_names.contains(peer.as_str()) {
@@ -416,8 +480,10 @@ pub fn parse(text: &str) -> Result<Config, String> {
                 // must describe the same link.
                 match peer_pc.uplink.as_ref() {
                     None => {}
-                    Some(Uplink::Internal { switch: back, port: back_port })
-                        if back == &sw.name && *back_port == *port => {}
+                    Some(Uplink::Internal {
+                        switch: back,
+                        port: back_port,
+                    }) if back == &sw.name && *back_port == *port => {}
                     Some(peer_uplink) => {
                         return Err(format!(
                             "switch '{}' port {} and switch '{}' port {} have conflicting uplink annotations ( '{}' vs '{}' )",
@@ -434,7 +500,10 @@ pub fn parse(text: &str) -> Result<Config, String> {
         }
     }
 
-    Ok(Config { switches })
+    Ok(Config {
+        switches,
+        vlan_names,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -465,10 +534,7 @@ pub fn dedupe_targets(targets: Vec<String>) -> Vec<String> {
 /// already probed adds its name and port configuration to the existing
 /// target.
 pub fn build_targets(command_line: Vec<String>, config: &Config) -> Vec<Target> {
-    let mut targets: Vec<Target> = command_line
-        .into_iter()
-        .map(Target::from_address)
-        .collect();
+    let mut targets: Vec<Target> = command_line.into_iter().map(Target::from_address).collect();
 
     for sw in &config.switches {
         if let Some(target) = targets.iter_mut().find(|t| t.address == sw.target) {
@@ -607,6 +673,47 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_vlan_names() {
+        let text = r#"
+            [vlans]
+            100 = "VoIP"
+            200 = "  cameras  "
+
+            [switches.core]
+            target = "192.168.0.1"
+        "#;
+        let config = parse(text).unwrap();
+        assert_eq!(config.vlan_names.get(&100), Some(&"VoIP".to_string()));
+        // The name is trimmed.
+        assert_eq!(config.vlan_names.get(&200), Some(&"cameras".to_string()));
+
+        // Without a [vlans] section the map is empty.
+        let config = parse("[switches.core]\ntarget = \"192.168.0.1\"").unwrap();
+        assert!(config.vlan_names.is_empty());
+    }
+
+    #[test]
+    fn test_parse_rejects_bad_vlan_names() {
+        // A VLAN ID outside the 802.1Q range.
+        for id in ["0", "4095"] {
+            let text = format!("[vlans]\n{id} = \"x\"");
+            let err = parse(&text).unwrap_err();
+            assert!(err.contains("invalid VLAN ID"), "{id}: {err}");
+        }
+
+        // A non-numeric key ( the TOML parser rejects it ).
+        let err = parse("[vlans]\nabc = \"x\"").unwrap_err();
+        assert!(!err.is_empty(), "a non-numeric VLAN ID must be rejected");
+
+        // An empty name.
+        for name in ["", "   "] {
+            let text = format!("[vlans]\n100 = \"{name}\"");
+            let err = parse(&text).unwrap_err();
+            assert!(err.contains("empty VLAN name"), "{name:?}: {err}");
+        }
+    }
+
+    #[test]
     fn test_parse_rejects_unused_with_speed_expectation() {
         for field in ["expected_speed_mbps = 1000", "expected_duplex = \"full\""] {
             let text = format!(
@@ -678,7 +785,10 @@ mod tests {
             config.switches[0].ports.get(&2),
             Some(&port(Some("rack-1"), Some(1000.0), None))
         );
-        assert_eq!(config.switches[0].ports.get(&3), Some(&port(Some("spare"), None, None)));
+        assert_eq!(
+            config.switches[0].ports.get(&3),
+            Some(&port(Some("spare"), None, None))
+        );
 
         assert_eq!(config.switches[1].name, "edge");
         assert_eq!(config.switches[1].target, "192.168.0.2");
@@ -955,7 +1065,17 @@ mod tests {
 
     #[test]
     fn test_parse_rejects_bad_uplink() {
-        for uplink in ["", "external:", "edge", "edge:", ":8", "edge:0", "edge:abc", "edge:999", "external router"] {
+        for uplink in [
+            "",
+            "external:",
+            "edge",
+            "edge:",
+            ":8",
+            "edge:0",
+            "edge:abc",
+            "edge:999",
+            "external router",
+        ] {
             let text = format!(
                 r#"
                     [switches.core]
@@ -1052,10 +1172,7 @@ mod tests {
         .unwrap();
 
         let targets = build_targets(
-            vec![
-                "192.168.0.1:eth0".to_string(),
-                "192.168.0.9".to_string(),
-            ],
+            vec!["192.168.0.1:eth0".to_string(), "192.168.0.9".to_string()],
             &config,
         );
 
@@ -1073,7 +1190,10 @@ mod tests {
         assert_eq!(targets[1].ports.len(), 0);
         assert_eq!(targets[2].address, "192.168.0.2");
         assert_eq!(targets[2].name, Some("edge".to_string()));
-        assert_eq!(targets[2].ports.get(&2), Some(&port(Some("server"), None, None)));
+        assert_eq!(
+            targets[2].ports.get(&2),
+            Some(&port(Some("server"), None, None))
+        );
     }
 
     #[test]
@@ -1086,7 +1206,13 @@ mod tests {
                 ports: BTreeMap::new(),
             },
         ];
-        assert_eq!(Target::find(&targets, "192.168.0.2").unwrap().name.as_deref(), Some("core"));
+        assert_eq!(
+            Target::find(&targets, "192.168.0.2")
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("core")
+        );
         assert!(Target::find(&targets, "192.168.0.3").is_none());
     }
 }

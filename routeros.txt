@@ -1,0 +1,359 @@
+# 2026-11-10 15:35:51 by RouterOS 7.25.1
+# software id = S9DZ-NG87
+#
+# model = RB750Gr3
+# serial number = 8AFF0A6049C3
+/interface list
+add comment=defconf name=WAN
+add comment=defconf name=LAN
+add name=TRUSTED
+/ip firewall connection tracking
+set udp-timeout=10s
+/ip neighbor discovery-settings
+set discover-interface-list=LAN
+/ipv6 settings
+set disable-ipv6=yes max-neighbor-entries=8192
+/interface lte apn
+set [ find default=yes ] ip-type=ipv4 use-network-apn=no
+/interface wireless security-profiles
+set [ find default=yes ] supplicant-identity=MikroTik
+/ip dhcp-server network
+add address=10.0.20.0/24 dns-server=10.0.20.204,8.8.8.8 gateway=10.0.20.1
+add address=10.0.30.0/24 dns-server=10.0.20.204,8.8.8.8 gateway=10.0.30.1
+add address=10.0.40.0/24 dns-server=10.0.20.204,8.8.8.8 gateway=10.0.40.1
+add address=10.0.50.0/24 dns-server=10.0.20.204,8.8.8.8 gateway=10.0.50.1
+add address=10.0.60.0/24 dns-server=192.168.178.1 gateway=10.0.60.1
+add address=10.0.70.0/24 dns-server=10.0.20.204 gateway=10.0.70.1
+add address=10.0.80.0/24 dns-server=10.0.20.204,8.8.8.8 gateway=10.0.80.1
+add address=192.168.88.0/24 comment=defconf dns-server=8.8.8.8 gateway=192.168.88.1
+/ip dns static
+add address=192.168.88.1 name=router.lan type=A
+/ip firewall address-list
+add address=10.0.20.204 list="k8s dns"
+add address=10.0.20.202 list="k8s http"
+add address=192.168.178.0/24 list="fritzbox lan"
+add address=10.0.20.201 list="k8s mqtt"
+add address=10.0.20.203 list="k8s homeassistant"
+add address=10.0.20.206 list="k8s media samba"
+add address=10.0.20.205 list="k8s unifi"
+add address=239.255.255.250 list=ssdp
+add address=10.0.20.207 list="k8s minecraft bedrock"
+add address=10.0.20.208 list="k8s minecraft"
+add address=10.0.20.209 list="k8s bedrock connect"
+add address=10.0.20.210 list="k8s paperless smb"
+/ip ipsec profile
+set [ find default=yes ] dpd-interval=2m dpd-maximum-failures=5
+/ip pool
+add name=dhcp_pool1 ranges=192.168.88.100-192.168.88.200
+add name=dhcp_pool30 ranges=10.0.30.100-10.0.30.200
+add name=dhcp_pool40 ranges=10.0.40.100-10.0.40.200
+add name=dhcp_pool50 ranges=10.0.50.100-10.0.50.200
+add name=dhcp_pool60 ranges=10.0.60.100-10.0.60.200
+add name=dhcp_pool70 ranges=10.0.70.100-10.0.70.200
+add name=dhcp_pool20 ranges=10.0.20.100-10.0.20.150
+add name=dhcp_pool80 ranges=10.0.80.100-10.0.80.200
+/ip smb users
+set [ find default=yes ] disabled=yes
+/ip ssh
+set known-hosts-validation=no
+/interface bridge
+add admin-mac=74:4D:28:DE:9E:07 auto-mac=no comment=defconf name=bridge port-cost-mode=short
+/interface wireguard
+add listen-port=13231 mtu=1420 name=wireguard1
+/interface vlan
+add interface=bridge name=vlan10_mgmt vlan-id=10
+add interface=bridge name=vlan20_server vlan-id=20
+add interface=bridge name=vlan30_client vlan-id=30
+add interface=bridge name=vlan40_guest vlan-id=40
+add interface=bridge name=vlan50_iot vlan-id=50
+add interface=bridge name=vlan60_voip vlan-id=60
+add interface=bridge name=vlan70_camera vlan-id=70
+add interface=bridge name=vlan80_printer vlan-id=80
+/interface list member
+add comment=defconf interface=bridge list=LAN
+add comment=defconf interface=ether1 list=WAN
+add interface=vlan20_server list=LAN
+add interface=vlan30_client list=LAN
+add interface=vlan30_client list=TRUSTED
+add interface=wireguard1 list=TRUSTED
+add interface=vlan10_mgmt list=LAN
+/interface ovpn-server server
+add auth=sha1,md5 mac-address=FE:D1:55:E4:88:F8 name=ovpn-server1
+/interface wireguard peers
+add allowed-address=192.168.98.2/32 !client-listen-port comment="philipp pc" interface=wireguard1 public-key=\
+    "op/elL9q0xapYxELmrg+57r4qCbdVeySotumS4/xKyM="
+add allowed-address=192.168.98.3/32 !client-listen-port comment="philipp handy" interface=wireguard1 public-key=\
+    "D5qxJFfIbDeqnzN0fp33iUFpAsGdZGGVxRKqW3lhyxE="
+add allowed-address=192.168.98.4/32 comment="philipp macbook" interface=wireguard1 public-key=\
+    "5rVyJUwtNzAJTGSlZd1b6whjgvkexr5dCV1msQz1eS4="
+/ip address
+add address=192.168.88.1/24 comment=defconf interface=bridge network=192.168.88.0
+add address=192.168.178.10/24 interface=ether1 network=192.168.178.0
+add address=10.0.10.1/24 interface=vlan10_mgmt network=10.0.10.0
+add address=10.0.20.1/24 interface=vlan20_server network=10.0.20.0
+add address=10.0.30.1/24 interface=vlan30_client network=10.0.30.0
+add address=10.0.40.1/24 interface=vlan40_guest network=10.0.40.0
+add address=10.0.70.1/24 interface=vlan70_camera network=10.0.70.0
+add address=10.0.50.1/24 interface=vlan50_iot network=10.0.50.0
+add address=10.0.60.1/24 interface=vlan60_voip network=10.0.60.0
+add address=10.0.80.1/24 interface=vlan80_printer network=10.0.80.0
+add address=192.168.98.1/24 interface=wireguard1 network=192.168.98.0
+/ip dhcp-client
+add comment=defconf disabled=yes interface=ether1 name=client1
+/ip dhcp-server
+add address-pool=dhcp_pool1 interface=bridge lease-time=10m name=dhcp1
+add address-pool=dhcp_pool30 interface=vlan30_client name=dhcp30
+add address-pool=dhcp_pool40 interface=vlan40_guest lease-time=10m name=dhcp40
+add address-pool=dhcp_pool50 interface=vlan50_iot lease-time=1d name=dhcp50
+add address-pool=dhcp_pool60 interface=vlan60_voip lease-time=1d name=dhcp60
+add address-pool=dhcp_pool70 interface=vlan70_camera lease-time=1d name=dhcp70
+add address-pool=dhcp_pool20 interface=vlan20_server lease-time=10m name=dhcp20
+add address-pool=dhcp_pool80 interface=vlan80_printer lease-time=1d name=dhcp80
+/ip dhcp-server lease
+add address=192.168.88.113 client-id=1:fc:ec:da:89:6d:df mac-address=FC:EC:DA:89:6D:DF server=dhcp1
+add address=192.168.88.114 client-id=1:fc:ec:da:89:2d:4a mac-address=FC:EC:DA:89:2D:4A server=dhcp1
+add address=10.0.50.100 mac-address=00:17:88:41:C6:E7 server=dhcp50
+add address=10.0.70.100 client-id=1:b4:fb:e4:9f:9f:c7 comment="POE Camera" mac-address=B4:FB:E4:9F:9F:C7 server=dhcp70
+add address=10.0.30.100 client-id=1:a8:13:74:86:a1:47 comment="Panasonic TV" mac-address=A8:13:74:86:A1:47 server=dhcp30
+add address=10.0.30.108 client-id=1:0:a0:de:db:6e:46 comment="Wohnzimmer MC" mac-address=00:A0:DE:DB:6E:46 server=dhcp30
+add address=10.0.30.114 client-id=1:4:92:26:da:16:a4 comment="pc franci" mac-address=04:92:26:DA:16:A4 server=dhcp30
+add address=10.0.50.199 comment="Vacuum Rockrobo S5" mac-address=7C:49:EB:A0:B8:D2 server=dhcp50
+add address=10.0.50.101 comment="iot rpi" mac-address=B8:27:EB:DD:B7:AE server=dhcp50
+add address=10.0.60.101 mac-address=7C:2F:80:AB:1E:C8 server=dhcp60
+add address=10.0.50.105 comment="ZigBee Gateway" mac-address=8C:CE:4E:94:77:83 server=dhcp50
+add address=10.0.50.110 comment="ESP Speaker" mac-address=94:B5:55:39:A1:A0 server=dhcp50
+add address=10.0.80.100 client-id=1:38:1a:52:f1:b5:19 comment="Epson Printer" mac-address=38:1A:52:F1:B5:19 server=dhcp80
+add address=10.0.50.108 mac-address=A8:48:FA:C0:79:F6 server=dhcp50
+add address=10.0.30.104 client-id=1:0:a0:de:d2:ee:4 comment="Schlafzimmer MC" mac-address=00:A0:DE:D2:EE:04 server=dhcp30
+add address=10.0.30.102 client-id=1:dc:e5:5b:39:1a:5d comment="handy franci" mac-address=DC:E5:5B:39:1A:5D server=dhcp30
+add address=10.0.30.112 client-id=1:e0:bd:a0:46:af:9c comment="handy philipp" mac-address=E0:BD:A0:46:AF:9C server=dhcp30
+add address=10.0.30.118 client-id=1:4:7c:16:49:68:39 comment="pc philipp" mac-address=04:7C:16:49:68:39 server=dhcp30
+add address=10.0.50.109 mac-address=18:74:2E:11:C9:72 server=dhcp50
+add address=10.0.30.117 client-id=1:4c:ab:4f:27:c8:c2 comment="ipad franci" mac-address=4C:AB:4F:27:C8:C2 server=dhcp30
+add address=10.0.50.111 mac-address=E8:C7:CF:5D:63:CE server=dhcp50
+add address=10.0.30.106 client-id=1:58:cb:52:94:6e:e4 comment="handy linus" mac-address=58:CB:52:94:6E:E4 server=dhcp30
+add address=10.0.30.81 comment="talos master 1 dev" mac-address=08:00:27:A4:60:18 server=dhcp30
+add address=10.0.30.82 comment="talos master 2 dev" mac-address=08:00:27:52:C0:A8 server=dhcp30
+add address=10.0.30.83 comment="talos maste r3 dev" mac-address=08:00:27:21:89:78 server=dhcp30
+add address=10.0.50.112 mac-address=B4:C2:6A:8C:7C:00 server=dhcp50
+add address=10.0.50.113 client-id=1:48:e7:29:11:6a:54 mac-address=48:E7:29:11:6A:54 server=dhcp50
+add address=192.168.88.111 client-id=1:9c:5:d6:1c:52:fc mac-address=9C:05:D6:1C:52:FC server=dhcp1
+add address=192.168.88.110 client-id=1:9c:5:d6:19:a4:a4 mac-address=9C:05:D6:19:A4:A4 server=dhcp1
+add address=10.0.20.84 comment="talos worker 1 prod n100" mac-address=9C:6B:00:34:4F:37 server=dhcp20
+add address=10.0.20.81 comment="talos master 1 prod cubi001" mac-address=30:9C:23:A1:24:31 server=dhcp20
+add address=10.0.20.82 comment="talos master 2 prod cubi002" mac-address=30:9C:23:A1:F7:1B server=dhcp20
+add address=10.0.20.83 comment="talos master 3 prod cubi003" mac-address=30:9C:23:D7:EB:2D server=dhcp20
+add address=10.0.20.85 comment="talos worker 2 prod ugreen nas" mac-address=6C:1F:F7:0C:3F:C8 server=dhcp20
+add address=10.0.50.114 client-id=1:24:2f:d0:30:9e:25 comment="Tapo C125 Living Room" mac-address=24:2F:D0:30:9E:25 server=dhcp50
+add address=10.0.50.117 client-id=1:20:23:51:9c:15:f5 comment="Tapo C110" mac-address=20:23:51:9C:15:F5 server=dhcp50
+add address=10.0.50.197 comment="Dyson Fan" mac-address=C8:FF:77:DE:73:AA server=dhcp50
+add address=10.0.30.119 client-id=1:48:e1:5c:79:a8:fd comment="apple tv" mac-address=48:E1:5C:79:A8:FD server=dhcp30
+add address=10.0.30.129 client-id=1:0:50:b6:e5:11:3d comment="docking station" mac-address=00:50:B6:E5:11:3D server=dhcp30
+add address=10.0.50.115 client-id=1:a0:dd:6c:a0:ed:bc comment="Shelly Strom" mac-address=A0:DD:6C:A0:ED:BC server=dhcp50
+add address=10.0.50.131 client-id=1:90:15:6:fa:ce:bc comment="BT Proxy Flur" mac-address=90:15:06:FA:CE:BC server=dhcp50
+add address=10.0.30.109 client-id=1:d0:ef:76:6d:75:5b mac-address=D0:EF:76:6D:75:5B server=dhcp30
+add address=10.0.50.118 comment="Plug Network" mac-address=34:98:7A:EC:10:6E server=dhcp50
+add address=10.0.30.116 client-id=1:26:e5:b:95:cf:84 comment="mac philipp" mac-address=26:E5:0B:95:CF:84 server=dhcp30
+add address=10.0.30.125 client-id=1:c2:2b:fa:e:d8:8f comment="pc philipp" mac-address=C2:2B:FA:0E:D8:8F server=dhcp30
+add address=10.0.30.113 client-id=1:14:13:33:c1:86:37 comment=steamdeck mac-address=14:13:33:C1:86:37 server=dhcp30
+add address=10.0.50.123 comment="Plug Washing Machine" mac-address=34:98:7A:EB:D1:E8 server=dhcp50
+add address=10.0.30.132 client-id=1:2a:b:8c:f6:76:73 mac-address=2A:0B:8C:F6:76:73 server=dhcp30
+add address=10.0.30.150 comment="Nintendo Switch 2" mac-address=3C:A9:AB:04:E2:C7 server=dhcp30
+add address=10.0.30.146 client-id=1:f4:a3:10:70:9c:af mac-address=F4:A3:10:70:9C:AF server=dhcp30
+add address=10.0.30.138 client-id=1:44:b7:d0:e6:cb:52 mac-address=44:B7:D0:E6:CB:52 server=dhcp30
+add address=10.0.30.149 client-id=1:58:a0:23:9a:7:2c mac-address=58:A0:23:9A:07:2C server=dhcp30
+add address=10.0.50.133 client-id=1:d0:cf:13:f:db:d4 comment="BT Proxy Isabelle" mac-address=D0:CF:13:0F:DB:D4 server=dhcp50
+add address=10.0.50.132 client-id=1:d0:cf:13:f:ce:90 comment="BT Proxy Linus" mac-address=D0:CF:13:0F:CE:90 server=dhcp50
+add address=10.0.50.124 comment="Plug Dish Washer" mac-address=34:98:7A:EB:D2:9F server=dhcp50
+add address=10.0.50.198 client-id=1:70:c9:32:5b:99:49 comment="Vacuum X10+" mac-address=70:C9:32:5B:99:49 server=dhcp50
+add address=10.0.50.134 client-id=1:d0:cf:13:f:e0:ac comment="BT Proxy Wohnzimmer" mac-address=D0:CF:13:0F:E0:AC server=dhcp50
+add address=10.0.50.129 client-id=1:68:55:d4:d7:97:13 comment="Epson Scanner" mac-address=68:55:D4:D7:97:13 server=dhcp50
+add address=10.0.50.104 client-id=1:d0:ef:76:6d:75:5b comment="OpenDTU GW" mac-address=D0:EF:76:6D:75:5B server=dhcp50
+add address=10.0.50.119 client-id=1:48:f6:ee:d6:6f:68 comment="Shelly Markise" mac-address=48:F6:EE:D6:6F:68 server=dhcp50
+add address=10.0.30.120 client-id=1:26:97:84:5a:48:53 comment="iphone isa" mac-address=26:97:84:5A:48:53 server=dhcp30
+add address=10.0.30.115 client-id=1:ae:e8:37:c5:91:11 comment="ipad isa\?" mac-address=AE:E8:37:C5:91:11 server=dhcp30
+add address=10.0.30.121 client-id=1:fc:9d:5:32:78:b2 comment="pc philipp new" mac-address=FC:9D:05:32:78:B2 server=dhcp30
+/ip dns
+set allow-remote-requests=yes servers=8.8.8.8
+/ip firewall filter
+add action=accept chain=input comment="defconf: accept established,related,untracked" connection-state=established,related,untracked
+add action=drop chain=input comment="defconf: drop invalid" connection-state=invalid
+add action=accept chain=input comment="defconf: accept ICMP" protocol=icmp
+add action=accept chain=input comment="allow BGP from k8s nodes for MetalLB" dst-port=179 in-interface=vlan20_server protocol=tcp \
+    src-address=10.0.20.0/24
+add action=accept chain=input comment="wireguard server" dst-port=13231 in-interface-list=WAN protocol=udp
+add action=accept chain=forward comment="allow client to fritzbox rtsp/streaming" disabled=yes dst-address=192.168.178.0/24 in-interface=\
+    vlan30_client out-interface=ether1
+add action=accept chain=forward comment="allow fritzbox streaming to client" disabled=yes dst-address=10.0.30.0/24 in-interface=ether1 \
+    out-interface=vlan30_client src-address=192.168.178.0/24
+add action=drop chain=input comment="defconf: drop all not coming from LAN" in-interface-list=!LAN
+add action=fasttrack-connection chain=forward comment="defconf: fasttrack" connection-state=established,related
+add action=accept chain=forward comment="defconf: accept in ipsec policy" ipsec-policy=in,ipsec
+add action=accept chain=forward comment="defconf: accept out ipsec policy" ipsec-policy=out,ipsec
+add action=accept chain=forward comment="defconf: accept established,related, untracked" connection-state=established,related,untracked
+add action=drop chain=forward comment="defconf: drop invalid" connection-state=invalid
+add action=accept chain=forward comment="allow external access to k8s ingress" dst-address-list="k8s http" dst-port=80,443 out-interface=\
+    vlan20_server port="" protocol=tcp
+add action=accept chain=forward comment="allow minecraft from anywhere to server" dst-address-list="k8s minecraft" dst-port=25565 \
+    out-interface=vlan20_server protocol=tcp
+add action=accept chain=forward comment="allow minecraft bedrock from anywhere to server" dst-address-list="k8s minecraft bedrock" \
+    dst-port=19132 out-interface=vlan20_server protocol=udp
+add action=accept chain=forward comment="allow bedrock connect from anywhere to server" dst-address-list="k8s bedrock connect" dst-port=\
+    19132 out-interface=vlan20_server protocol=udp
+add action=accept chain=forward comment="allow dns from fritzbox to server" dst-address-list="k8s dns" dst-port=53 out-interface=\
+    vlan20_server protocol=udp src-address-list="fritzbox lan"
+add action=drop chain=forward comment="defconf:  drop all from WAN not DSTNATed" connection-nat-state=!dstnat connection-state=new \
+    in-interface-list=WAN
+add action=drop chain=forward comment="drop traffic from iot network to fritzbox network" connection-state=new dst-address-list=\
+    "fritzbox lan" in-interface=vlan50_iot
+add action=drop chain=forward comment="drop traffic from iot network to any internal network" connection-state=new disabled=yes \
+    dst-address-list="!k8s dns service" in-interface=vlan50_iot out-interface-list=!WAN
+add action=drop chain=forward comment="drop traffic from guest network to fritzbox network" connection-state=new dst-address-list=\
+    "fritzbox lan" in-interface=vlan40_guest
+add action=drop chain=forward comment="drop traffic from guest network to any internal network" connection-state=new dst-address-list=\
+    "!k8s dns" in-interface=vlan40_guest out-interface-list=!WAN
+add action=drop chain=forward comment="drop traffic from voip network to any internal network" connection-state=new dst-address-list=\
+    "!k8s dns" in-interface=vlan60_voip out-interface-list=!WAN
+add action=drop chain=forward comment="drop traffic from camera network to any internal network" connection-state=new dst-address-list=\
+    "!k8s dns" in-interface=vlan70_camera out-interface-list=!WAN
+add action=accept chain=forward comment="allow client to access switch management" dst-address=192.168.88.0/24 in-interface=vlan30_client \
+    out-interface=bridge
+add action=accept chain=forward comment="allow ssh from client to server" dst-port=22 in-interface-list=TRUSTED out-interface=\
+    vlan20_server port="" protocol=tcp
+add action=accept chain=forward comment="allow any iot device to access homeassistant" dst-address-list="k8s homeassistant" in-interface=\
+    vlan50_iot out-interface=vlan20_server
+add action=accept chain=forward comment="allow any iot device to access mqtt" dst-address-list="k8s mqtt" in-interface=vlan50_iot \
+    out-interface=vlan20_server protocol=tcp
+add action=accept chain=forward comment="allow smb from client to server" dst-address-list="k8s media samba" dst-port=445 \
+    in-interface-list=TRUSTED out-interface=vlan20_server protocol=tcp
+add action=accept chain=forward comment="allow smb from scanner to paperless samba" dst-address-list="k8s paperless smb" dst-port=445 \
+    out-interface=vlan20_server protocol=tcp src-address=10.0.50.129
+add action=accept chain=forward comment="allow k8s api from client to server" dst-port=6443 in-interface-list=TRUSTED out-interface=\
+    vlan20_server protocol=tcp
+add action=accept chain=forward comment="allow talos api from client to server" connection-state="" dst-port=50000 in-interface-list=\
+    TRUSTED out-interface=vlan20_server protocol=tcp
+add action=accept chain=forward comment="allow mqtt from client to server" dst-address-list="k8s mqtt" in-interface-list=TRUSTED \
+    out-interface=vlan20_server protocol=tcp
+add action=accept chain=forward comment="allow icmp from anywhere to server" out-interface=vlan20_server protocol=icmp
+add action=accept chain=forward comment="allow dns from any to server" dst-address-list="k8s dns" out-interface=vlan20_server protocol=udp
+add action=accept chain=forward comment="allow unifi from any to server" dst-address-list="k8s unifi" out-interface=vlan20_server
+add action=accept chain=forward comment="allow ssdp from client to anywhere" dst-address-list=ssdp dst-port=1900 in-interface=\
+    vlan30_client protocol=udp
+add action=accept chain=forward comment="allow http from anywhere to server" dst-address-list="k8s http" dst-port=80,443 out-interface=\
+    vlan20_server protocol=tcp
+add action=accept chain=forward comment="allow mgmt to server" in-interface=vlan10_mgmt out-interface=vlan20_server
+add action=reject chain=forward comment="reject and traffic to server" log=yes out-interface=vlan20_server reject-with=\
+    icmp-network-unreachable
+add action=accept chain=forward comment="count traffic to client" out-interface=vlan30_client
+/ip firewall nat
+add action=masquerade chain=srcnat comment="defconf: masquerade" disabled=yes ipsec-policy=out,none out-interface-list=WAN
+/ip route
+add check-gateway=ping disabled=no distance=1 dst-address=0.0.0.0/0 gateway=192.168.178.1 pref-src="" routing-table=main scope=30 \
+    target-scope=10
+/ipv6 nd
+# automatic dns option advertising is not started, re-apply dns config
+set [ find default=yes ] advertise-dns=yes
+/routing bfd configuration
+add disabled=no interfaces=all min-rx=200ms min-tx=200ms multiplier=5
+/routing bgp template
+set default as=65530 disabled=no output.network=bgp-networks
+/routing bgp instance
+add as=64512 disabled=no name=bgp-instance-1 router-id=10.0.20.1
+/routing bgp connection
+add afi=ip disabled=no instance=bgp-instance-1 local.role=ebgp name=metallb-cubi001 output.network=bgp-networks remote.address=\
+    10.0.20.81/32 .as=64513 routing-table=main
+add afi=ip disabled=no instance=bgp-instance-1 local.role=ebgp name=metallb-cubi002 output.network=bgp-networks remote.address=\
+    10.0.20.82/32 .as=64513 routing-table=main
+add afi=ip disabled=no instance=bgp-instance-1 local.role=ebgp name=metallb-cubi003 output.network=bgp-networks remote.address=\
+    10.0.20.83/32 .as=64513 routing-table=main
+add afi=ip disabled=no instance=bgp-instance-1 local.role=ebgp name=metallb-n100 output.network=bgp-networks remote.address=10.0.20.84/32 \
+    .as=64513 routing-table=main
+add afi=ip disabled=no instance=bgp-instance-1 local.role=ebgp name=metallb-ugreen output.network=bgp-networks remote.address=\
+    10.0.20.85/32 .as=64513 routing-table=main
+/routing igmp-proxy interface
+add interface=vlan30_client upstream=yes
+add interface=vlan50_iot
+add interface=vlan20_server
+add interface=vlan80_printer
+/routing ospf instance
+add disabled=no name=default-v2 version=2
+/routing ospf area
+add area-id=0.0.0.0 disabled=yes instance=default-v2 name=backbone-v2 type=default
+/system clock
+set time-zone-name=Europe/Berlin
+/system ntp client
+set enabled=yes
+/system ntp client servers
+add address=193.4.58.77
+add address=185.82.232.254
+/tool mac-server
+set allowed-interface-list=LAN
+/tool mac-server mac-winbox
+set allowed-interface-list=LAN
+/tool netwatch
+add comment=fritzbox disabled=no host=192.168.178.1 interval=1m timeout=1s type=simple
+add comment=cubi001 disabled=no host=10.0.20.81 interval=1m timeout=1s type=simple
+add comment=cubi002 disabled=no host=10.0.20.82 interval=1m timeout=1s type=simple
+add comment=cubi003 disabled=no host=10.0.20.83 interval=1m timeout=1s type=simple
+add comment=switch1 disabled=no host=192.168.88.11 interval=1m timeout=1s type=simple
+add comment=switch2 disabled=no host=192.168.88.12 interval=1m timeout=1s type=simple
+add comment=switch3 disabled=no host=192.168.88.13 interval=1m timeout=1s type=simple
+add comment="voip phone" disabled=yes host=10.0.60.100 interval=1m timeout=1s type=simple
+add comment=camera disabled=no host=10.0.70.100 interval=1m timeout=1s type=simple
+add comment=hue disabled=no host=10.0.50.100 interval=1m timeout=1s type=simple
+add comment="lte uplink" disabled=yes host=192.168.8.1 interval=1m timeout=1s type=simple
+add comment="dns1 ext" disabled=no down-script="" host=1.1.1.1 http-codes="" test-script="" type=simple up-script=""
+add comment="dns3 ext" disabled=no down-script="" host=9.9.9.9 http-codes="" test-script="" type=simple up-script=""
+add comment="dns2 ext" disabled=no down-script="" host=8.8.8.8 http-codes="" test-script="" type=simple up-script=""
+add comment=worker1 disabled=no down-script="" host=10.0.20.84 test-script="" type=simple up-script=""
+add comment=worker2 disabled=no down-script="" host=10.0.20.85 test-script="" type=simple up-script=""
+add comment="k8s traefik http" disabled=no down-script="" host=10.0.20.202 http-codes=301 test-script="" type=http-get up-script=""
+add comment="k8s unifi https" disabled=no down-script="" host=10.0.20.205 http-codes=302 port=8443 test-script="" type=https-get \
+    up-script=""
+add comment="dns blocky" disabled=no dns-server=10.0.20.204 down-script="" host=www.google.de record-type=A test-script="" type=dns \
+    up-script=""
+add comment="k8s mqtt" disabled=no down-script="" host=10.0.20.201 port=1883 test-script="" type=tcp-conn up-script=""
+add comment="ap living room" disabled=no down-script="" host=192.168.88.110 test-script="" type=simple up-script=""
+add comment="ap office" disabled=no down-script="" host=192.168.88.111 test-script="" type=simple up-script=""
+add comment="k8s paperless smb" disabled=no down-script="" host=10.0.20.210 port=445 test-script="" type=tcp-conn up-script=""
+add comment="k8s media smb" disabled=no down-script="" host=10.0.20.206 port=445 test-script="" type=tcp-conn up-script=""
+/user ssh-keys
+add info=cardno:000609240836 key="ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQDZQEAJgJxm6nCYRCTmn6ZAKdLZAy63wmWoW9hOuJP57Y17CnCPJZUHfWO10DsUdEpV0\
+    H1fYMYuWqtM1F0faiIml9nrdikD5ti8fQ3XatkWKnBYAnwDYluSC8+UkE4URlH0amFk03xXfj9axKr/uvC/uDaywvsNCM0mr6MXBlzczEZzcvKzeiVwE5UM3f3+qkDDWi6P4iTL\
+    iL5X/KYkNpQSg39GNYP9AqIxPfLugi25tCM6tl1W2HzsJltA2g3WoEMKT+qSxmThVZ/wa+T9hyWmEKgkTLfPBzSD2yLd+O+HZYvxlM+a5wToVCU1H5uIgU5QMrH3Fi9trVi47id\
+    BDmbwzt4MV1fgwwmG5yjF1g+e5VjHp4w9EKz2UhduTPR+ds8n92g0nKKjnFlmhFGFF6t6Y+oP13fV65+t++XpViBs0Nh/9UAIyziBJ8qvflUuLhQGgKWghPfTg5K5Ytl8AEaiyd\
+    zr28kU8xiCAqqDccwwl/f47Jokm41Lh2rk2y9E2NnvVdectiOUhz26e7wGCTjyXAEL+WC+Ql31bnWXVRwZv2zZsI4W4yrKv9ZTYEQ2kKWV93mOJ69VS644qfl0bPVwU2EC0/0+W\
+    LDLoTxniVpnjk860quVrzaMZzIMgOWJGqvKuu/IMaRLOXcyIpUti2iCD/6sX0YT687ND/ewDDttKw==" user=admin
+/interface bridge port
+add bridge=bridge comment=defconf interface=ether2 internal-path-cost=10 path-cost=10
+add bridge=bridge comment=defconf interface=ether3 internal-path-cost=10 path-cost=10
+add bridge=bridge interface=ether4 internal-path-cost=10 path-cost=10
+add bridge=bridge interface=ether5 internal-path-cost=10 path-cost=10
+/interface bridge vlan
+# vlan-filtering is disabled
+add bridge=bridge tagged=bridge,ether2,ether3,ether4 vlan-ids=10
+# vlan-filtering is disabled
+add bridge=bridge tagged=bridge,ether2,ether3,ether4 vlan-ids=20
+# vlan-filtering is disabled
+add bridge=bridge tagged=bridge,ether2,ether3,ether4 vlan-ids=30
+# vlan-filtering is disabled
+add bridge=bridge tagged=bridge,ether2,ether3,ether4 vlan-ids=40
+# vlan-filtering is disabled
+add bridge=bridge tagged=bridge,ether2,ether3,ether4 vlan-ids=50
+# vlan-filtering is disabled
+add bridge=bridge tagged=bridge,ether2,ether3,ether4 vlan-ids=60
+# vlan-filtering is disabled
+add bridge=bridge tagged=bridge,ether2,ether3,ether4 vlan-ids=70
+# vlan-filtering is disabled
+add bridge=bridge tagged=bridge,ether2,ether3,ether4 vlan-ids=80
+# vlan-filtering is disabled
+add bridge=bridge tagged=bridge untagged=ether2,ether3,ether4,ether5 vlan-ids=1
+/interface list member
+add interface=*E list=WAN
+/ip firewall nat
+add action=masquerade chain=srcnat comment="lte nat" disabled=yes out-interface=*E
+add action=dst-nat chain=dstnat dst-port=53 in-interface=vlan50_iot protocol=udp to-addresses=10.0.20.204 to-ports=53
+add action=dst-nat chain=dstnat dst-port=53 in-interface=vlan40_guest protocol=udp to-addresses=10.0.20.204 to-ports=53
+add action=dst-nat chain=dstnat dst-port=53 in-interface=vlan50_iot protocol=tcp to-addresses=10.0.20.204 to-ports=53
+add action=dst-nat chain=dstnat dst-port=53 in-interface=vlan40_guest protocol=tcp to-addresses=10.0.20.204 to-ports=53
+add action=masquerade chain=srcnat comment="wireguard nat" out-interface-list=WAN src-address=192.168.98.0/24

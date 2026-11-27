@@ -7,7 +7,7 @@ ExecStart=/usr/local/bin/prosafe_exporter
 User=nobody
 # Options can also be set through environment variables ( the command
 # line takes precedence ):
-#Environment=TARGET=192.168.88.11:eth0,192.168.88.12:eth0
+#Environment=TARGET=192.168.77.11:eth0,192.168.77.12:eth0
 #Environment=PROBE_TIMEOUT=1
 #Environment=LOG_LEVEL=debug
 

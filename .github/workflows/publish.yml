@@ -1,0 +1,233 @@
+name: Build and Publish
+
+on:
+  workflow_call:
+    secrets:
+      GHCR_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  build-and-push:
+    name: Build and Push Multi-arch
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+            target: x86_64-unknown-linux-musl
+            binary: prosafe_exporter
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-musl
+            binary: prosafe_exporter
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Setup Rust
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: stable
+        target: ${{ matrix.target }}
+
+    - name: Setup MUSL
+      run: |
+        sudo apt-get -qq update && sudo apt-get -qq install -y musl-tools
+
+    - name: Cache cargo registry
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+        key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-
+
+    - name: Cache cargo build
+      uses: actions/cache@v4
+      with:
+        path: target
+        key: ${{ runner.os }}-${{ matrix.target }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+
+    - name: Build release binary
+      run: cargo build --release --target=${{ matrix.target }}
+
+    - name: Verify binary
+      run: |
+        file target/${{ matrix.target }}/release/${{ matrix.binary }}
+        target/${{ matrix.target }}/release/${{ matrix.binary }} --version
+
+    - name: Upload binary artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: prosafe_exporter-${{ matrix.arch }}
+        path: target/${{ matrix.target }}/release/${{ matrix.binary }}
+        retention-days: 1
+
+  create-multiarch-manifest:
+    name: Create Multi-arch Manifest
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request'
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Log in to GHCR
+      uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GHCR_TOKEN }}
+
+    - name: Extract version from tag
+      id: get_version
+      run: |
+        VERSION=${GITHUB_REF#refs/tags/}
+        VERSION=${VERSION#v}
+        echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+    - name: Download AMD64 binary
+      uses: actions/download-artifact@v4
+      with:
+        name: prosafe_exporter-amd64
+        path: artifacts/amd64
+
+    - name: Download ARM64 binary
+      uses: actions/download-artifact@v4
+      with:
+        name: prosafe_exporter-arm64
+        path: artifacts/arm64
+
+    - name: Build and push AMD64 image
+      run: |
+        docker build --platform linux/amd64 \
+          -t ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }}-amd64 \
+          -t ghcr.io/${{ github.repository_owner }}/prosafe_exporter:latest-amd64 \
+          -f - . <<'EOF'
+        FROM alpine:latest
+        RUN addgroup -S prosafe && adduser -S -G prosafe prosafe
+        WORKDIR /app
+        COPY artifacts/amd64/prosafe_exporter /app/prosafe_exporter
+        RUN chown prosafe:prosafe /app/prosafe_exporter && chmod 755 /app/prosafe_exporter
+        USER prosafe
+        EXPOSE 9493/tcp
+        ENTRYPOINT ["/app/prosafe_exporter"]
+        EOF
+
+    - name: Build and push ARM64 image
+      run: |
+        docker build --platform linux/arm64 \
+          -t ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }}-arm64 \
+          -t ghcr.io/${{ github.repository_owner }}/prosafe_exporter:latest-arm64 \
+          -f - . <<'EOF'
+        FROM alpine:latest
+        RUN addgroup -S prosafe && adduser -S -G prosafe prosafe
+        WORKDIR /app
+        COPY artifacts/arm64/prosafe_exporter /app/prosafe_exporter
+        RUN chown prosafe:prosafe /app/prosafe_exporter && chmod 755 /app/prosafe_exporter
+        USER prosafe
+        EXPOSE 9493/tcp
+        ENTRYPOINT ["/app/prosafe_exporter"]
+        EOF
+
+    - name: Push platform images
+      run: |
+        docker push ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }}-amd64
+        docker push ghcr.io/${{ github.repository_owner }}/prosafe_exporter:latest-amd64
+        docker push ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }}-arm64
+        docker push ghcr.io/${{ github.repository_owner }}/prosafe_exporter:latest-arm64
+
+    - name: Create and push multi-arch manifest
+      run: |
+        docker manifest create ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }} \
+          ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }}-amd64 \
+          ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }}-arm64
+        docker manifest push ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }}
+
+        docker manifest create ghcr.io/${{ github.repository_owner }}/prosafe_exporter:latest \
+          ghcr.io/${{ github.repository_owner }}/prosafe_exporter:latest-amd64 \
+          ghcr.io/${{ github.repository_owner }}/prosafe_exporter:latest-arm64
+        docker manifest push ghcr.io/${{ github.repository_owner }}/prosafe_exporter:latest
+
+  sbom-and-scan:
+    name: Generate SBOM and Scan
+    needs: create-multiarch-manifest
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Extract version from tag
+      id: get_version
+      run: |
+        VERSION=${GITHUB_REF#refs/tags/}
+        VERSION=${VERSION#v}
+        echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+    - name: Set up Syft
+      uses: anchore/sbom-action/download-syft@v0.17.0
+
+    - name: Generate SBOM for AMD64
+      run: |
+        syft ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }}-amd64 \
+          -o spdx-json=sbom-amd64-spdx.json \
+          -o cyclonedx-json=sbom-amd64-cyclonedx.json
+
+    - name: Generate SBOM for ARM64
+      run: |
+        syft ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }}-arm64 \
+          -o spdx-json=sbom-arm64-spdx.json \
+          -o cyclonedx-json=sbom-arm64-cyclonedx.json
+
+    - name: Generate combined SBOM
+      run: |
+        syft ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }} \
+          -o spdx-json=sbom-spdx.json \
+          -o cyclonedx-json=sbom-cyclonedx.json
+
+    - name: Set up Grype
+      uses: anchore/scan-action/download-grype@v0.17.0
+
+    - name: Scan AMD64 image
+      run: |
+        grype ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }}-amd64 \
+          -o table=vulnerability-report-amd64.txt \
+          -o json=vulnerability-report-amd64.json \
+          -o sarif=vulnerability-report-amd64.sarif || true
+
+    - name: Scan ARM64 image
+      run: |
+        grype ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }}-arm64 \
+          -o table=vulnerability-report-arm64.txt \
+          -o json=vulnerability-report-arm64.json \
+          -o sarif=vulnerability-report-arm64.sarif || true
+
+    - name: Scan combined image
+      run: |
+        grype ghcr.io/${{ github.repository_owner }}/prosafe_exporter:${{ steps.get_version.outputs.version }} \
+          -o table=vulnerability-report.txt \
+          -o json=vulnerability-report.json \
+          -o sarif=vulnerability-report.sarif || true
+
+    - name: Upload SBOMs and scan reports as release assets
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ github.ref }}
+        files: |
+          sbom-*.json
+          vulnerability-report*.txt
+          vulnerability-report*.json
+          vulnerability-report*.sarif
+        fail_on_unmatched_files: false

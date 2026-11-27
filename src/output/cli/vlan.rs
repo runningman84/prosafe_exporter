@@ -4,7 +4,7 @@
 //! mismatch markers ( the `!` prefixes ).
 
 use crate::core::engine_text;
-use crate::core::map::{port_vlans, vlans_text, SwitchMap};
+use crate::core::map::{SwitchMap, port_vlans, vlans_text};
 use crate::output::cli::render::{pad_left, pad_right, truncate};
 
 /// The VLAN section of the map output ( one per switch with VLAN data ):
@@ -62,12 +62,12 @@ pub fn vlan_section(sw: &SwitchMap) -> Option<String> {
                         mark(
                             vlans_text(&v.untagged),
                             p.expected_untagged_vlans.is_empty()
-                                || v.untagged == p.expected_untagged_vlans
+                                || v.untagged == p.expected_untagged_vlans,
                         ),
                         mark(
                             vlans_text(&v.tagged),
                             p.expected_tagged_vlans.is_empty()
-                                || v.tagged == p.expected_tagged_vlans
+                                || v.tagged == p.expected_tagged_vlans,
                         ),
                     )
                 })
@@ -78,15 +78,17 @@ pub fn vlan_section(sw: &SwitchMap) -> Option<String> {
             // digits do not squeeze the column ).
             let width = |idx: usize, min: usize| {
                 raw.iter()
-                    .map(|r| match idx {
-                        0 => &r.0,
-                        1 => &r.1,
-                        2 => &r.2,
-                        3 => &r.3,
-                        _ => &r.4,
-                    }
-                    .chars()
-                    .count())
+                    .map(|r| {
+                        match idx {
+                            0 => &r.0,
+                            1 => &r.1,
+                            2 => &r.2,
+                            3 => &r.3,
+                            _ => &r.4,
+                        }
+                        .chars()
+                        .count()
+                    })
                     .max()
                     .unwrap_or(min)
                     .max(min)
@@ -131,7 +133,7 @@ pub fn vlan_section(sw: &SwitchMap) -> Option<String> {
 
             // A membership engine without memberships can only mean that
             // the second ( membership ) query did not answer.
-            if matches!(v.engine, Some(1 | 2 | 3 | 4)) && v.memberships.is_empty() {
+            if matches!(v.engine, Some(1..=4)) && v.memberships.is_empty() {
                 out.push_str("  ( membership data missing )\n");
             }
             Some(out)
@@ -148,7 +150,8 @@ mod tests {
     use super::*;
     use crate::core::map::PortMap;
     use crate::core::stats::{Duplex, Link, VlanMembership, VlanPvid, VlanStats};
-    use crate::output::cli::{render_with, TopoFormat};
+    use crate::output::cli::{TopoFormat, render_with};
+    use std::collections::BTreeMap;
 
     fn port(port: u8, link: Option<Link>, duplex: Option<Duplex>, name: Option<&str>) -> PortMap {
         PortMap {
@@ -188,9 +191,18 @@ mod tests {
         VlanStats {
             engine: Some(4),
             pvids: vec![
-                VlanPvid { port_no: 1, pvid: 1 },
-                VlanPvid { port_no: 2, pvid: 1 },
-                VlanPvid { port_no: 3, pvid: 100 },
+                VlanPvid {
+                    port_no: 1,
+                    pvid: 1,
+                },
+                VlanPvid {
+                    port_no: 2,
+                    pvid: 1,
+                },
+                VlanPvid {
+                    port_no: 3,
+                    pvid: 100,
+                },
             ],
             memberships: vec![
                 VlanMembership {
@@ -215,18 +227,36 @@ mod tests {
             true,
             vec![
                 port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), Some("PC")),
-                port(2, Some(Link::Speed1Gbps), Some(Duplex::Full), Some("uplink")),
+                port(
+                    2,
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                    Some("uplink"),
+                ),
                 port(4, Some(Link::None), None, None),
             ],
         );
         sw.vlan = Some(vlan_fixture());
 
-        let out = render_with(&[sw], false, TopoFormat::List);
+        let out = render_with(
+            &[sw],
+            &BTreeMap::new(),
+            false,
+            TopoFormat::List,
+            TopoFormat::List,
+        );
 
-        assert!(out.contains("vlans ( engine: 802.1Q advanced ):"), "{}", out);
+        assert!(
+            out.contains("vlans ( engine: 802.1Q advanced ):"),
+            "{}",
+            out
+        );
         assert!(out.contains("pvid"), "{}", out);
         // The header line carries the column names of the table.
-        let head = out.lines().find(|l| l.trim_start().starts_with("port")).unwrap();
+        let head = out
+            .lines()
+            .find(|l| l.trim_start().starts_with("port"))
+            .unwrap();
         assert!(head.contains("untagged"), "{head}");
         assert!(head.contains("tagged"), "{head}");
         // The row of port 2 ( in the VLAN table ) carries the PVID ( 1 ),
@@ -248,7 +278,12 @@ mod tests {
             true,
             vec![
                 port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), Some("PC")),
-                port(2, Some(Link::Speed1Gbps), Some(Duplex::Full), Some("uplink")),
+                port(
+                    2,
+                    Some(Link::Speed1Gbps),
+                    Some(Duplex::Full),
+                    Some("uplink"),
+                ),
                 port(3, Some(Link::None), None, Some("free")),
             ],
         );
@@ -271,7 +306,13 @@ mod tests {
         let p3 = sw.ports.iter_mut().find(|p| p.port == 3).unwrap();
         p3.unused = true;
 
-        let out = render_with(&[sw], false, TopoFormat::List);
+        let out = render_with(
+            &[sw],
+            &BTreeMap::new(),
+            false,
+            TopoFormat::List,
+            TopoFormat::List,
+        );
 
         // The footer explains the "!" marker and the unused ports.
         assert!(
@@ -305,7 +346,10 @@ mod tests {
             .expect("a VLAN row of port 3");
         assert!(!row3.contains('!'), "{row3}");
         // The port grid marks no mismatch for the down, unused port.
-        let grid = out.lines().find(|l| l.contains("down")).expect("a grid line");
+        let grid = out
+            .lines()
+            .find(|l| l.contains("down"))
+            .expect("a grid line");
         assert!(!grid.contains("!3"), "{grid}");
     }
 
@@ -323,8 +367,18 @@ mod tests {
             memberships: Vec::new(),
         });
 
-        let out = render_with(&[sw], false, TopoFormat::List);
-        assert!(out.contains("vlans: engine disabled ( no VLAN data )"), "{}", out);
+        let out = render_with(
+            &[sw],
+            &BTreeMap::new(),
+            false,
+            TopoFormat::List,
+            TopoFormat::List,
+        );
+        assert!(
+            out.contains("vlans: engine disabled ( no VLAN data )"),
+            "{}",
+            out
+        );
         // No table and no footer explanation for a disabled engine.
         assert!(!out.contains("untagged"), "{}", out);
         assert!(!out.contains("vlans: pvid ="), "{}", out);
@@ -341,8 +395,18 @@ mod tests {
             vec![port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), None)],
         );
         failed.vlan_error = Some("no response".to_string());
-        let out = render_with(&[failed], false, TopoFormat::List);
-        assert!(out.contains("vlans: probe failed ( see the log )"), "{}", out);
+        let out = render_with(
+            &[failed],
+            &BTreeMap::new(),
+            false,
+            TopoFormat::List,
+            TopoFormat::List,
+        );
+        assert!(
+            out.contains("vlans: probe failed ( see the log )"),
+            "{}",
+            out
+        );
         assert!(out.contains("1G/f"), "{}", out);
 
         // No VLAN data and no probe error ( e.g. the probe is disabled or
@@ -353,7 +417,13 @@ mod tests {
             true,
             vec![port(1, Some(Link::Speed1Gbps), Some(Duplex::Full), None)],
         );
-        let out = render_with(&[absent], false, TopoFormat::List);
+        let out = render_with(
+            &[absent],
+            &BTreeMap::new(),
+            false,
+            TopoFormat::List,
+            TopoFormat::List,
+        );
         assert!(!out.contains("vlans"), "{}", out);
     }
 }

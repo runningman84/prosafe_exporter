@@ -3,108 +3,72 @@
 //! port map page of the / endpoint and the landing page.
 
 use http_body_util::Full;
-use hyper::body::Bytes;
 use hyper::Response;
+use hyper::body::Bytes;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// The canonical repository of this exporter ( the `repository` field
+/// of Cargo.toml, with a fallback to the URL of the fork ): the landing
+/// page and the legend of the port map link to it.
+pub fn repo_url() -> &'static str {
+    option_env!("CARGO_PKG_REPOSITORY")
+        .unwrap_or("https://github.com/runningman84/prosafe_exporter")
+}
+
+/// The content security policy of the pages: same origin by default;
+/// inline scripts and styles ( the pages are generated on the server,
+/// so they cannot use nonces ); the two CDN scripts ( marked.js,
+/// mermaid.js ) from jsDelivr.
+const CONTENT_SECURITY_POLICY: &str = concat!(
+    "default-src 'self'; ",
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; ",
+    "style-src 'self' 'unsafe-inline'; ",
+    "img-src 'self' data:; ",
+    "connect-src 'self'"
+);
+
 /// The head of the web page ( / and the landing page ): a
-/// self-contained stylesheet ( light / dark via prefers-color-scheme; the
-/// `st-*` classes color the link states, like the colors of the --map
-/// output ) and two CDN scripts ( marked.js renders the markdown blocks,
+/// self-contained stylesheet ( light / dark via the system color
+/// scheme, forced per page with ?theme=dark or ?theme=light; the `st-*`
+/// classes color the link states, like the colors of the --map output
+/// ) and two CDN scripts ( marked.js renders the markdown blocks,
 /// mermaid.js the topology diagram; both degrade gracefully when they
 /// cannot be loaded, e.g. offline: the raw markdown and the embedded
-/// diagram source stay visible ).
-static PAGE_HEAD: &str = r#"<!doctype html>
+/// diagram source stay visible ). The stylesheet itself is the static
+/// file style.css, compiled in with include_str!, and the small inline
+/// script applies the forced theme of the ?theme parameter before the
+/// first paint ( the stylesheet switches on the data-theme attribute
+/// of the <html> element ).
+static PAGE_HEAD: &str = concat!(
+    r#"<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ProSAFE Exporter</title>
-<style>
-:root {
-  --bg: #f6f8fa; --card: #ffffff; --text: #1f2328; --muted: #656d76;
-  --border: #d8dee4; --accent: #0969da; --code-bg: #f0f3f6; --warn: #bc4c00;
-  --st-10g: #0a6b2f; --bg-st-10g: #d9f2e3;
-  --st-1g: #1a7f37;  --bg-st-1g: #e4f5ea;
-  --st-100m: #9a6700; --bg-st-100m: #fdf3cf;
-  --st-10m: #7d4e00;  --bg-st-10m: #faeecb;
-  --st-down: #cf222e; --bg-st-down: #ffe9e7;
-  --st-unknown: #6e7781; --bg-st-unknown: #eef1f4;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0d1117; --card: #151b23; --text: #e6edf3; --muted: #8b949e;
-    --border: #2d333b; --accent: #58a6ff; --code-bg: #1c2128; --warn: #e3b341;
-    --st-10g: #56d364; --bg-st-10g: #0f2e1c;
-    --st-1g: #3fb950;  --bg-st-1g: #0f2417;
-    --st-100m: #e3b341; --bg-st-100m: #2d230e;
-    --st-10m: #d29922;  --bg-st-10m: #2b2110;
-    --st-down: #f85149; --bg-st-down: #2d1215;
-    --st-unknown: #8b949e; --bg-st-unknown: #1c2128;
-  }
-}
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
-.container { max-width: 1080px; margin: 0 auto; padding: 1.25rem 1rem 2.5rem; }
-a { color: var(--accent); text-decoration: none; }
-a:hover { text-decoration: underline; }
-h1 { font-size: 1.35rem; margin: 0 0 .25rem; }
-h2 { font-size: 1.05rem; margin: 0; }
-.muted { color: var(--muted); }
-.page-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem 1rem; margin-bottom: .5rem; }
-.page-head nav { margin-left: auto; display: flex; gap: 1rem; }
-.page-head nav a { font-size: .9rem; }
-.card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.25rem; margin: 1rem 0; }
-.badge { display: inline-block; padding: .05rem .6rem; border-radius: 999px; font-size: .75rem; font-weight: 600; letter-spacing: .03em; }
-.badge.up { color: var(--st-1g); background: var(--bg-st-1g); }
-.badge.down { color: var(--st-down); background: var(--bg-st-down); }
-.switch-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem 1rem; margin-bottom: .5rem; }
-.switch-name { font-size: 1.1rem; font-weight: 600; color: var(--text); }
-.switch-name:hover { color: var(--accent); text-decoration: none; }
-.switch-addr { font-size: .8rem; color: var(--muted); background: var(--code-bg); padding: .1rem .45rem; border-radius: 6px; }
-.switch-error { margin: .25rem 0 .5rem; padding: .4rem .7rem; border-radius: 8px; color: var(--st-down); background: var(--bg-st-down); font-size: .9rem; }
-.chips { display: flex; flex-wrap: wrap; gap: .4rem; margin: .25rem 0 .75rem; }
-.chip { font-size: .78rem; padding: .12rem .6rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); background: var(--card); }
-.chip.warn { color: var(--warn); border-color: var(--warn); font-weight: 600; }
-.port-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: .4rem; }
-.port { position: relative; text-align: center; border: 1px solid var(--border); border-radius: 8px; padding: .3rem .2rem .4rem; background: var(--bg-st-unknown); }
-.port-no { display: block; font-size: .68rem; color: var(--muted); }
-.port-state { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .85rem; font-weight: 600; }
-.port.st-1g { background: var(--bg-st-1g); } .port.st-1g .port-state { color: var(--st-1g); }
-.port.st-10g { background: var(--bg-st-10g); } .port.st-10g .port-state { color: var(--st-10g); }
-.port.st-100m { background: var(--bg-st-100m); } .port.st-100m .port-state { color: var(--st-100m); }
-.port.st-10m { background: var(--bg-st-10m); } .port.st-10m .port-state { color: var(--st-10m); }
-.port.st-down { background: var(--bg-st-down); } .port.st-down .port-state { color: var(--st-down); }
-.port.mismatch { outline: 2px solid var(--warn); outline-offset: -1px; }
-.port.mismatch::after { content: "!"; position: absolute; top: -8px; right: -8px; width: 17px; height: 17px; border-radius: 50%; background: var(--warn); color: #fff; font-size: .7rem; font-weight: 700; line-height: 17px; }
-.state { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; }
-.state.st-1g { color: var(--st-1g); } .state.st-10g { color: var(--st-10g); }
-.state.st-100m { color: var(--st-100m); } .state.st-10m { color: var(--st-10m); }
-.state.st-down { color: var(--st-down); } .state.st-unknown { color: var(--st-unknown); }
-table.port-names { width: 100%; border-collapse: collapse; margin-top: .9rem; font-size: .88rem; }
-table.port-names th, table.port-names td { border: 1px solid var(--border); padding: .3rem .55rem; text-align: left; }
-table.port-names th { background: var(--code-bg); font-weight: 600; }
-td.vlan-mismatch { color: var(--warn); font-weight: 600; }
-.diagram { display: flex; justify-content: center; align-items: center; overflow-x: auto; padding: .75rem 0; min-height: 48px; }
-.diagram:empty::before { content: "rendering diagram \2026"; color: var(--muted); font-size: .85rem; }
-.diagram svg { max-width: 100%; height: auto; }
-.diagram-note { color: var(--muted); font-size: .85rem; display: block; margin-bottom: .5rem; }
-.diagram-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-top: .25rem; font-size: .85rem; }
-pre.code { background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: .7rem .9rem; overflow-x: auto; font-size: .78rem; line-height: 1.45; margin: .5rem 0; }
-details summary { cursor: pointer; color: var(--muted); font-size: .85rem; }
-div.md { font-size: .95rem; }
-div.md p { margin: .4rem 0; }
-div.md ul { margin: .4rem 0; padding-left: 1.3rem; }
-div.md code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .85em; background: var(--code-bg); border: 1px solid var(--border); border-radius: 5px; padding: .05em .35em; }
-div.md-fallback { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .82rem; white-space: pre-wrap; background: var(--code-bg); border-radius: 8px; padding: .6rem .8rem; }
-footer.legend { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid var(--border); }
-</style>
+<script>
+// Apply the forced theme ( ?theme=dark / ?theme=light ) before the
+// first paint: the stylesheet switches on the data-theme attribute of
+// the <html> element.
+(function () {
+  try {
+    var t = new URLSearchParams(window.location.search).get("theme");
+    if (t === "dark" || t === "light") {
+      document.documentElement.setAttribute("data-theme", t);
+    }
+  } catch (e) {}
+})();
+</script>
+<style>"#,
+    include_str!("style.css"),
+    r#"</style>
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js" defer></script>
 <script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js" defer></script>
 </head>
 <body>
 <div class="container">
-"#;
+"#
+);
 
 /// The foot of the web page: the small amount of JavaScript that
 /// renders the markdown blocks ( marked.js ) and the topology diagram
@@ -144,7 +108,11 @@ static PAGE_FOOT: &str = r#"
       var target = document.getElementById(src.getAttribute("data-target"));
       if (!target) { continue; }
       if (window.mermaid && typeof mermaid.render === "function") {
-        var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        // The theme of the diagram follows the theme of the page: the
+        // forced theme ( ?theme= ) first, then the system color scheme.
+        var forced = new URLSearchParams(window.location.search).get("theme");
+        var dark = forced === "dark"
+          || (forced !== "light" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
         mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "default" });
         mermaid.render("diagram-" + target.id, src.textContent.trim()).then(
           function (res) {
@@ -231,7 +199,11 @@ pub(crate) fn html_escape(text: &str) -> String {
 /// fresh on every request and re-probed in the background by the page
 /// every 30 seconds ) with the page header ( the probe timestamp and the
 /// navigation links ).
-pub(crate) fn map_page_response(body: &str, targets: usize, self_url: &str) -> Response<Full<Bytes>> {
+pub(crate) fn map_page_response(
+    body: &str,
+    targets: usize,
+    self_url: &str,
+) -> Response<Full<Bytes>> {
     let mut page = String::with_capacity(body.len() + 8192);
     page.push_str(PAGE_HEAD);
     page.push_str(&format!(
@@ -245,6 +217,7 @@ pub(crate) fn map_page_response(body: &str, targets: usize, self_url: &str) -> R
     Response::builder()
         .header("Content-Type", "text/html; charset=utf-8")
         .header("Cache-Control", "no-store")
+        .header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         .body(Full::new(Bytes::from(page)))
         .expect("map page response is always valid")
 }
@@ -289,8 +262,14 @@ pub(crate) fn probe_disabled_response() -> Response<Full<Bytes>> {
 /// The markdown of the landing page ( no static target configured ): how
 /// to configure the targets that the map page shows. Rendered by
 /// marked.js ( the raw markdown stays visible when the script could not
-/// be loaded ).
-const LANDING_MARKDOWN: &str = "**No static targets are configured** — this page shows the port map of the targets given with `--target` ( repeat the flag or use a comma-separated list ) or in the [TOML config file](https://github.com/dalance/prosafe_exporter#configuration-file) ( `--config` ).\n\nWith targets configured, this page shows a live port map of every switch: the link state of each port ( color-coded, with the port names from the config file ) and — for ports marked as `uplink` — the interconnect topology as a Mermaid diagram. The map is probed fresh on every request and re-probed automatically in the background every 30 seconds.";
+/// be loaded ). The link to the config file documentation points at the
+/// canonical repository ( repo_url ).
+pub(crate) fn landing_markdown() -> String {
+    format!(
+        "**No static targets are configured** — this page shows the port map of the targets given with `--target` ( repeat the flag or use a comma-separated list ) or in the [TOML config file]({}#configuration-file) ( `--config` ).\n\nWith targets configured, this page shows a live port map of every switch: the link state of each port ( color-coded, with the port names from the config file ), — for ports marked as `uplink` — the link topology as a Mermaid diagram, and ( when the switches carry a VLAN table ) the VLAN topology: a summary table and a per-VLAN table of member ports and connected segments over the uplinks that carry the VLAN. The map is probed fresh on every request and re-probed automatically in the background every 30 seconds.",
+        repo_url()
+    )
+}
 
 /// The landing page ( no static target configured ): the title, the
 /// navigation links and a markdown "Getting started" block.
@@ -302,12 +281,14 @@ pub(crate) fn landing_page_response() -> Response<Full<Bytes>> {
     page.push_str("<section class=\"card\">\n<h2>Getting started</h2>\n");
     page.push_str(&format!(
         "<div class=\"md\">{}</div>\n</section>\n",
-        html_escape(LANDING_MARKDOWN)
+        html_escape(&landing_markdown())
     ));
     page.push_str(PAGE_FOOT);
 
     Response::builder()
         .header("Content-Type", "text/html; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         .body(Full::new(Bytes::from(page)))
         .expect("static landing page response is always valid")
 }
